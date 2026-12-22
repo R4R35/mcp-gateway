@@ -196,6 +196,91 @@ def finish_task_if_running(
         return cur.rowcount > 0
 
 
+def complete_task(
+    task_id: int,
+    status: str,
+    result: str | None = None,
+    error: str | None = None,
+    *,
+    conversation_id: str | None = None,
+    tokens_used: int | None = None,
+    routed_model: str | None = None,
+    route_reason: str | None = None,
+) -> str | None:
+    """Atomically finalize a 'running' task, preserving any accepted cancellation."""
+    now = _now()
+    with _transaction() as conn:
+        cur = conn.execute(
+            "UPDATE tasks SET status = ?, result = ?, error = ?, updated_at = ?, "
+            "conversation_id = COALESCE(?, conversation_id), "
+            "tokens_used = COALESCE(?, tokens_used), "
+            "routed_model = COALESCE(?, routed_model), "
+            "route_reason = COALESCE(?, route_reason) "
+            "WHERE id = ? AND status = 'running'",
+            (
+                status,
+                result,
+                error,
+                now,
+                conversation_id,
+                tokens_used,
+                routed_model,
+                route_reason,
+                task_id,
+            ),
+        )
+        if cur.rowcount > 0:
+            return status
+
+        cur = conn.execute(
+            "UPDATE tasks SET status = 'cancelled', "
+            "error = COALESCE(error, 'Cancelled by user.'), updated_at = ?, "
+            "conversation_id = COALESCE(?, conversation_id), "
+            "tokens_used = COALESCE(?, tokens_used), "
+            "routed_model = COALESCE(?, routed_model), "
+            "route_reason = COALESCE(?, route_reason) "
+            "WHERE id = ? AND status = 'cancelling'",
+            (
+                now,
+                conversation_id,
+                tokens_used,
+                routed_model,
+                route_reason,
+                task_id,
+            ),
+        )
+        if cur.rowcount > 0:
+            return "cancelled"
+
+        row = conn.execute("SELECT status FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        return str(row["status"]) if row else None
+
+
+def reconcile_interrupted_task(task_id: int) -> str | None:
+    """Atomically finalize a 'cancelling' task as cancelled, or requeue if still 'running'."""
+    now = _now()
+    with _transaction() as conn:
+        cur = conn.execute(
+            "UPDATE tasks SET status = 'cancelled', "
+            "error = COALESCE(error, 'Cancelled by user.'), updated_at = ? "
+            "WHERE id = ? AND status = 'cancelling'",
+            (now, task_id),
+        )
+        if cur.rowcount > 0:
+            return "cancelled"
+
+        cur = conn.execute(
+            "UPDATE tasks SET status = 'pending', updated_at = ? "
+            "WHERE id = ? AND status = 'running'",
+            (now, task_id),
+        )
+        if cur.rowcount > 0:
+            return "pending"
+
+        row = conn.execute("SELECT status FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        return str(row["status"]) if row else None
+
+
 def requeue_task(task_id: int) -> bool:
     with _transaction() as conn:
         cur = conn.execute(

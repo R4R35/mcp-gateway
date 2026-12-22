@@ -15,6 +15,7 @@ import discord
 from discord import app_commands
 from dotenv import load_dotenv
 
+import guardrails
 import queue_db
 import router
 
@@ -111,23 +112,15 @@ def validate_workdir(
     workdir: str | None,
     default_workdir: str | None,
     allowed_roots: tuple[Path, ...],
+    *,
+    workspace_root: Path | None = None,
 ) -> tuple[str | None, str | None]:
-    candidate = (workdir or "").strip() or (default_workdir or "").strip()
-    if not candidate:
-        return None, None
-
-    try:
-        resolved = Path(candidate).expanduser().resolve()
-    except OSError as exc:
-        return None, f"Invalid working directory: {exc}"
-
-    if allowed_roots and not any(resolved.is_relative_to(root) for root in allowed_roots):
-        return None, f"Working directory is outside DISCORD_ALLOWED_WORKDIRS: {resolved}"
-
-    if not resolved.is_dir():
-        return None, f"Working directory does not exist: {resolved}"
-
-    return str(resolved), None
+    return guardrails.resolve_task_workdir(
+        workdir,
+        workspace_root=workspace_root,
+        default_workdir=default_workdir,
+        allowed_roots=allowed_roots,
+    )
 
 
 def _update_fence_state(text: str, active_lang: str | None) -> str | None:
@@ -247,6 +240,9 @@ class BotConfig:
     wait_timeout: int = 600
     enable_reply_followups: bool = True
     message_content_intent: bool = True
+    workspace_root: Path | None = None
+    guardrails_enabled: bool = True
+    extra_deny_patterns: tuple[str, ...] = ()
 
     @classmethod
     def from_env(cls, *, require_token: bool = True) -> "BotConfig":
@@ -284,6 +280,7 @@ class BotConfig:
             "DISCORD_MESSAGE_CONTENT_INTENT",
             default=default_intent,
         )
+        guardrail_cfg = guardrails.GuardrailConfig.from_env()
 
         return cls(
             token=token,
@@ -297,6 +294,9 @@ class BotConfig:
             wait_timeout=wait_timeout,
             enable_reply_followups=enable_reply_followups,
             message_content_intent=message_content_intent,
+            workspace_root=guardrail_cfg.workspace_root,
+            guardrails_enabled=guardrail_cfg.prompt_guard_enabled,
+            extra_deny_patterns=guardrail_cfg.extra_deny_patterns,
         )
 
 
@@ -501,8 +501,20 @@ class GatewayBot(discord.Client):
                 await interaction.response.send_message("Not authorized.", ephemeral=True)
                 return
 
+            verdict = guardrails.check_prompt_guardrails(
+                prompt,
+                enabled=self.config.guardrails_enabled,
+                extra_deny_patterns=self.config.extra_deny_patterns,
+            )
+            if not verdict.allowed:
+                await interaction.response.send_message(f"🛡️ {verdict.reason}", ephemeral=True)
+                return
+
             resolved_workdir, err = validate_workdir(
-                workdir, self.config.default_workdir, self.config.allowed_workdirs
+                workdir,
+                self.config.default_workdir,
+                self.config.allowed_workdirs,
+                workspace_root=self.config.workspace_root,
             )
             if err:
                 await interaction.response.send_message(f"❌ {err}", ephemeral=True)
@@ -712,8 +724,20 @@ class GatewayBot(discord.Client):
         if not follow_up_conv_id and not is_listen_channel:
             return
 
+        verdict = guardrails.check_prompt_guardrails(
+            prompt,
+            enabled=self.config.guardrails_enabled,
+            extra_deny_patterns=self.config.extra_deny_patterns,
+        )
+        if not verdict.allowed:
+            await message.reply(f"🛡️ {verdict.reason}", mention_author=False)
+            return
+
         resolved_workdir, err = validate_workdir(
-            None, self.config.default_workdir, self.config.allowed_workdirs
+            None,
+            self.config.default_workdir,
+            self.config.allowed_workdirs,
+            workspace_root=self.config.workspace_root,
         )
         if err:
             await message.reply(f"❌ {err}", mention_author=False)
@@ -789,8 +813,23 @@ class GatewayBot(discord.Client):
             if not orig:
                 return
 
+            verdict = guardrails.check_prompt_guardrails(
+                str(orig["prompt"]),
+                enabled=self.config.guardrails_enabled,
+                extra_deny_patterns=self.config.extra_deny_patterns,
+            )
+            if not verdict.allowed:
+                try:
+                    await message.reply(f"🛡️ Cannot retry: {verdict.reason}", mention_author=False)
+                except discord.HTTPException:
+                    pass
+                return
+
             resolved_workdir, err = validate_workdir(
-                orig.get("workdir"), self.config.default_workdir, self.config.allowed_workdirs
+                orig.get("workdir"),
+                self.config.default_workdir,
+                self.config.allowed_workdirs,
+                workspace_root=self.config.workspace_root,
             )
             if err:
                 try:
@@ -805,6 +844,7 @@ class GatewayBot(discord.Client):
                 resolved_workdir,
                 model=orig.get("model"),
                 effort=orig.get("effort"),
+                conversation_id=orig.get("conversation_id"),
                 source="discord",
             )
             log(

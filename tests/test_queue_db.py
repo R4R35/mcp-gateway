@@ -239,6 +239,65 @@ class TestQueueDB(unittest.TestCase):
         self.assertEqual(row1["status"], "pending")
         self.assertEqual(row2["status"], "cancelled")
 
+    def test_complete_task_reconciles_running_and_cancelling_atomically(self) -> None:
+        queue_db.init_db()
+        t1 = queue_db.enqueue("normal finish")
+        t2 = queue_db.enqueue("race with cancel")
+        t3 = queue_db.enqueue("already done")
+
+        c1 = queue_db.claim_next_task()
+        assert c1 is not None and c1["id"] == t1
+        self.assertEqual(
+            queue_db.complete_task(t1, "done", result="ok", tokens_used=50),
+            "done",
+        )
+        r1 = queue_db.get_task(t1)
+        assert r1 is not None
+        self.assertEqual(r1["status"], "done")
+        self.assertEqual(r1["result"], "ok")
+        self.assertEqual(r1["tokens_used"], 50)
+
+        c2 = queue_db.claim_next_task()
+        assert c2 is not None and c2["id"] == t2
+        self.assertTrue(queue_db.cancel_task(t2))  # now cancelling
+        self.assertEqual(
+            queue_db.complete_task(t2, "done", result="late", tokens_used=99),
+            "cancelled",
+        )
+        r2 = queue_db.get_task(t2)
+        assert r2 is not None
+        self.assertEqual(r2["status"], "cancelled")
+        self.assertEqual(r2["tokens_used"], 99)
+
+        c3 = queue_db.claim_next_task()
+        assert c3 is not None and c3["id"] == t3
+        queue_db.finish_task(t3, "done", result="first")
+        self.assertEqual(queue_db.complete_task(t3, "failed", error="nope"), "done")
+        r3 = queue_db.get_task(t3)
+        assert r3 is not None
+        self.assertEqual(r3["status"], "done")
+        self.assertEqual(r3["result"], "first")
+
+        self.assertIsNone(queue_db.complete_task(99999, "done", result="ghost"))
+
+    def test_reconcile_interrupted_task_atomically(self) -> None:
+        queue_db.init_db()
+        t_run = queue_db.enqueue("interrupted while running")
+        t_cancel = queue_db.enqueue("interrupted while cancelling")
+
+        c1 = queue_db.claim_next_task()
+        c2 = queue_db.claim_next_task()
+        assert c1 is not None and c2 is not None
+        self.assertEqual(c1["id"], t_run)
+        self.assertEqual(c2["id"], t_cancel)
+        self.assertTrue(queue_db.cancel_task(t_cancel))
+
+        self.assertEqual(queue_db.reconcile_interrupted_task(t_run), "pending")
+        self.assertEqual(queue_db.reconcile_interrupted_task(t_cancel), "cancelled")
+        self.assertEqual(queue_db.get_task(t_run)["status"], "pending")  # type: ignore[index]
+        self.assertEqual(queue_db.get_task(t_cancel)["status"], "cancelled")  # type: ignore[index]
+        self.assertIsNone(queue_db.reconcile_interrupted_task(99999))
+
 
 if __name__ == "__main__":
     unittest.main()

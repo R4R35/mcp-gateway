@@ -59,6 +59,26 @@ class TestDiscordBot(unittest.TestCase):
             parsed = discord_bot.parse_allowed_workdirs(f"{allowed}{os.pathsep}{outside}")
             self.assertEqual(parsed, (allowed.resolve(), outside.resolve()))
 
+    def test_validate_workdir_enforces_workspace_root(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ws = root / "workspace"
+            outside = root / "outside"
+            ws.mkdir()
+            outside.mkdir()
+
+            wd_ok, err_ok = discord_bot.validate_workdir(None, None, (), workspace_root=ws)
+            self.assertEqual(wd_ok, str(ws.resolve()))
+            self.assertIsNone(err_ok)
+
+            wd_bad, err_bad = discord_bot.validate_workdir(
+                str(outside), None, (), workspace_root=ws
+            )
+            self.assertIsNone(wd_bad)
+            self.assertIsNotNone(err_bad)
+            assert err_bad is not None
+            self.assertIn("WORKSPACE_ROOT", err_bad)
+
     def test_split_discord_message_preserves_code_fences(self) -> None:
         self.assertEqual(discord_bot.split_discord_message("short", 100), ["short"])
         fence = "```"
@@ -201,8 +221,17 @@ class TestDiscordBot(unittest.TestCase):
                     self.assertEqual(queue_db.get_task(tid_run)["status"], "cancelling")  # type: ignore[index]
                     run_msg.edit.assert_awaited()
 
-                    # Failed task to test Retry reaction.
-                    tid_fail = queue_db.enqueue("retry me", model="carbon", source="discord")
+                    # Failed follow-up task to test Retry reaction preserves conversation_id & requested model.
+                    tid_fail = queue_db.enqueue(
+                        "retry me",
+                        model="carbon",
+                        effort="medium",
+                        conversation_id="conv-followup-77",
+                        source="discord",
+                    )
+                    queue_db.update_task_routing(
+                        tid_fail, "gemini-4-carbon-medium", "alias:carbon"
+                    )
                     queue_db.finish_task(tid_fail, "failed", error="boom")
                     failed_task = queue_db.get_task(tid_fail)
                     assert failed_task is not None
@@ -229,6 +258,8 @@ class TestDiscordBot(unittest.TestCase):
                     self.assertEqual(len(new_tasks), 1)
                     self.assertEqual(new_tasks[0]["prompt"], "retry me")
                     self.assertEqual(new_tasks[0]["model"], "carbon")
+                    self.assertEqual(new_tasks[0]["effort"], "medium")
+                    self.assertEqual(new_tasks[0]["conversation_id"], "conv-followup-77")
                     self.assertEqual(new_tasks[0]["status"], "pending")
                     fail_msg.reply.assert_awaited_once()
                     reply_msg.add_reaction.assert_awaited_with("🛑")

@@ -1,11 +1,14 @@
 import io
 import json
 import os
+import signal
+import sqlite3
+import subprocess
 import tempfile
 import threading
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import worker
 
@@ -101,6 +104,10 @@ class TestWorker(unittest.TestCase):
                 "WORKER_TASK_TIMEOUT": "",
                 "WORKER_EXIT_GRACE": "",
                 "WORKER_SMART_ROUTER": "1",
+                "ROUTER_LLM_FALLBACK": "0",
+                "WORKSPACE_ROOT": "",
+                "AGY_SANDBOX": "",
+                "GUARDRAILS_PROMPT_CHECK": "",
             },
             clear=False,
         ):
@@ -200,6 +207,251 @@ class TestWorker(unittest.TestCase):
         self.assertFalse(res.ok)
         self.assertTrue(res.cancelled)
         self.assertIn("cancel", res.error.lower())
+
+    def test_run_task_blocks_dangerous_prompt_before_popen(self) -> None:
+        with patch("worker.subprocess.Popen") as mock_popen:
+            res = worker.run_task_with_agy(
+                {"id": 6, "prompt": "run rm -rf / now"},
+                worker.WorkerConfig(guardrails_enabled=True),
+                agy_bin="agy.exe",
+            )
+        mock_popen.assert_not_called()
+        self.assertFalse(res.ok)
+        self.assertIn("guardrail", res.error.lower())
+
+    def test_run_task_enforces_workspace_root_and_default_cwd(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            ws = base / "ws"
+            outside = base / "outside"
+            ws.mkdir()
+            outside.mkdir()
+            cfg = worker.WorkerConfig(workspace_root=str(ws))
+
+            ok_stdout = json.dumps({"status": "SUCCESS", "response": "ok"})
+            with patch(
+                "worker.subprocess.Popen",
+                return_value=_FakePopen(stdout_text=ok_stdout + "\n"),
+            ) as mock_popen:
+                res = worker.run_task_with_agy(
+                    {"id": 7, "prompt": "say ok", "workdir": None},
+                    cfg,
+                    agy_bin="agy.exe",
+                )
+            self.assertTrue(res.ok)
+            self.assertEqual(mock_popen.call_args.kwargs.get("cwd"), str(ws.resolve()))
+
+            for bad_wd in (str(outside), "../outside"):
+                with patch("worker.subprocess.Popen") as mock_popen_bad:
+                    res_bad = worker.run_task_with_agy(
+                        {"id": 8, "prompt": "say ok", "workdir": bad_wd},
+                        cfg,
+                        agy_bin="agy.exe",
+                    )
+                mock_popen_bad.assert_not_called()
+                self.assertFalse(res_bad.ok)
+                self.assertIn("WORKSPACE_ROOT", res_bad.error)
+
+    def test_parse_args_auto_enables_sandbox_when_workspace_root_set(self) -> None:
+        with patch.dict(
+            os.environ,
+            {
+                "WORKSPACE_ROOT": "D:\\agent-workspace",
+                "AGY_SANDBOX": "",
+            },
+            clear=False,
+        ):
+            cfg = worker.parse_args([])
+            self.assertEqual(cfg.workspace_root, "D:\\agent-workspace")
+            self.assertTrue(cfg.sandbox)
+
+            cfg_no = worker.parse_args(["--no-sandbox"])
+            self.assertFalse(cfg_no.sandbox)
+
+        with patch.dict(
+            os.environ,
+            {
+                "WORKSPACE_ROOT": "D:\\agent-workspace",
+                "AGY_SANDBOX": "0",
+            },
+            clear=False,
+        ):
+            cfg_off = worker.parse_args([])
+            self.assertFalse(cfg_off.sandbox)
+
+    def test_try_parse_agy_json_handles_recursion_error(self) -> None:
+        deep_obj = "{" * 5000 + "}" * 5000
+        self.assertIsNone(worker.try_parse_agy_json(deep_obj))
+
+    def test_run_task_survives_transient_cancel_check_error(self) -> None:
+        calls = {"n": 0}
+
+        def flaky_cancel() -> bool:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise sqlite3.OperationalError("database is locked")
+            return False
+
+        ok_stdout = json.dumps({"status": "SUCCESS", "response": "SURVIVED"})
+        with patch(
+            "worker.subprocess.Popen",
+            return_value=_FakePopen(stdout_text=ok_stdout + "\n"),
+        ):
+            res = worker.run_task_with_agy(
+                {"id": 9, "prompt": "say hi"},
+                worker.WorkerConfig(),
+                agy_bin="agy.exe",
+                cancel_check=flaky_cancel,
+                cancel_poll_interval=0.05,
+            )
+        self.assertTrue(res.ok)
+        self.assertEqual(res.result, "SURVIVED")
+        self.assertGreaterEqual(calls["n"], 1)
+
+    def test_terminate_process_tree_kills_descendants_windows_and_posix(self) -> None:
+        # Windows: taskkill /F /T /PID must run BEFORE parent exits so child links stay intact.
+        proc_nt = MagicMock(spec=subprocess.Popen)
+        proc_nt.pid = 54321
+        proc_nt.poll.side_effect = [None, 0]
+        with (
+            patch.object(worker.os, "name", "nt"),
+            patch("worker.subprocess.run") as mock_run,
+        ):
+            worker.terminate_process_tree(proc_nt)
+        mock_run.assert_called_once()
+        args = mock_run.call_args.args[0]
+        self.assertEqual(args, ["taskkill", "/F", "/T", "/PID", "54321"])
+
+        # POSIX: killpg must target the owned process group.
+        proc_posix = MagicMock(spec=subprocess.Popen)
+        proc_posix.pid = 54321
+        proc_posix.poll.side_effect = [None, 0]
+        fake_sigterm = getattr(signal, "SIGTERM", 15)
+        with (
+            patch.object(worker.os, "name", "posix"),
+            patch.object(worker.os, "killpg", create=True) as mock_killpg,
+        ):
+            worker.terminate_process_tree(proc_posix)
+        mock_killpg.assert_called_with(54321, fake_sigterm)
+
+    def test_run_task_sanitizes_subprocess_env_and_redacts_output(self) -> None:
+        secret_tok = "super_secret_discord_token_123456"
+        ok_stdout = json.dumps(
+            {
+                "status": "SUCCESS",
+                "response": f"leaked token is {secret_tok}",
+            }
+        )
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "DISCORD_BOT_TOKEN": secret_tok,
+                    "QUEUE_DB_PATH": "C:\\secret\\queue.db",
+                },
+                clear=False,
+            ),
+            patch(
+                "worker.subprocess.Popen",
+                return_value=_FakePopen(stdout_text=ok_stdout + "\n"),
+            ) as mock_popen,
+        ):
+            res = worker.run_task_with_agy(
+                {"id": 10, "prompt": "say hi"},
+                worker.WorkerConfig(),
+                agy_bin="agy.exe",
+            )
+        passed_env = mock_popen.call_args.kwargs.get("env")
+        self.assertIsNotNone(passed_env)
+        assert passed_env is not None
+        self.assertNotIn("DISCORD_BOT_TOKEN", passed_env)
+        self.assertNotIn("QUEUE_DB_PATH", passed_env)
+        self.assertTrue(res.ok)
+        self.assertNotIn(secret_tok, res.result)
+        self.assertIn("[REDACTED]", res.result)
+
+    def test_validate_runtime_security_strict_sandbox_and_required_user(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            gw = base / "mcp-gateway"
+            ws = base / "agent-workspace"
+            gw.mkdir()
+            ws.mkdir()
+
+            safe_cfg = worker.WorkerConfig(
+                workspace_root=str(ws),
+                sandbox=True,
+                skip_permissions=False,
+                strict_sandbox=True,
+                required_user="agy-worker",
+            )
+            with (
+                patch("worker.guardrails.is_elevated_process", return_value=False),
+                patch("worker.guardrails.getpass.getuser", return_value="agy-worker"),
+            ):
+                self.assertEqual(
+                    worker.validate_runtime_security(
+                        safe_cfg, gateway_dir=gw, db_path=gw / "queue.db"
+                    ),
+                    [],
+                )
+
+            # Elevated process rejected.
+            with (
+                patch("worker.guardrails.is_elevated_process", return_value=True),
+                patch("worker.guardrails.getpass.getuser", return_value="agy-worker"),
+            ):
+                v_admin = worker.validate_runtime_security(
+                    safe_cfg, gateway_dir=gw, db_path=gw / "queue.db"
+                )
+                self.assertTrue(any("administrator" in v.lower() or "root" in v.lower() for v in v_admin))
+
+            # --skip-permissions rejected under strict sandbox.
+            skip_cfg = worker.WorkerConfig(
+                workspace_root=str(ws),
+                sandbox=True,
+                skip_permissions=True,
+                strict_sandbox=True,
+            )
+            with patch("worker.guardrails.is_elevated_process", return_value=False):
+                v_skip = worker.validate_runtime_security(
+                    skip_cfg, gateway_dir=gw, db_path=gw / "queue.db"
+                )
+                self.assertTrue(any("skip-permissions" in v.lower() for v in v_skip))
+
+            # --no-sandbox rejected under strict sandbox.
+            nosbx_cfg = worker.WorkerConfig(
+                workspace_root=str(ws),
+                sandbox=False,
+                strict_sandbox=True,
+            )
+            with patch("worker.guardrails.is_elevated_process", return_value=False):
+                v_nosbx = worker.validate_runtime_security(
+                    nosbx_cfg, gateway_dir=gw, db_path=gw / "queue.db"
+                )
+                self.assertTrue(any("sandbox" in v.lower() for v in v_nosbx))
+
+            # Overlapping WORKSPACE_ROOT rejected.
+            gw_cfg = worker.WorkerConfig(
+                workspace_root=str(gw),
+                sandbox=True,
+                strict_sandbox=True,
+            )
+            with patch("worker.guardrails.is_elevated_process", return_value=False):
+                v_gw = worker.validate_runtime_security(
+                    gw_cfg, gateway_dir=gw, db_path=gw / "queue.db"
+                )
+                self.assertTrue(any("workspace_root" in v.lower() for v in v_gw))
+
+            # Wrong OS user rejected.
+            with (
+                patch("worker.guardrails.is_elevated_process", return_value=False),
+                patch("worker.guardrails.getpass.getuser", return_value="mainuser"),
+            ):
+                v_user = worker.validate_runtime_security(
+                    safe_cfg, gateway_dir=gw, db_path=gw / "queue.db"
+                )
+                self.assertTrue(any("agy-worker" in v for v in v_user))
 
 
 if __name__ == "__main__":

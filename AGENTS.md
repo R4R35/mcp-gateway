@@ -7,6 +7,7 @@ Engineering guidelines and mandatory workflow rules for AI coding agents working
 - `mcp_gateway.py` — MCP server exposing queue tools (`enqueue_task`, `get_task_status`, `list_tasks`, `cancel_task`, `claim_next_task`, `finish_task`).
 - `queue_db.py` — SQLite WAL persistence layer, auto-migrations (`OPTIONAL_COLUMNS`), and transactional helpers.
 - `router.py` — Smart Model Router (stdlib-only, zero-token EN/RO heuristic tiers, short aliases, optional Stage-2 LLM tie-breaker).
+- `guardrails.py` — Defense-in-depth `WORKSPACE_ROOT` path/symlink containment and first-layer prompt safety guardrails.
 - `worker.py` — Headless queue poller executing tasks via `agy --no-server --output-format json`.
 - `discord_bot.py` — Optional `discord.py` frontend with slash commands (`/ask`, `/status`, `/tasks`, `/cancel`, `/models`, `/route`) and reply follow-ups.
 - `tests/` — Offline, stdlib `unittest` suite covering every module without external services or the real `queue.db`.
@@ -22,13 +23,13 @@ For **every** new feature, refactor, or bug fix:
 
 ```powershell
 # Windows (PowerShell)
-.\.venv\Scripts\python.exe -m py_compile router.py queue_db.py mcp_gateway.py worker.py discord_bot.py
+.\.venv\Scripts\python.exe -m py_compile guardrails.py router.py queue_db.py mcp_gateway.py worker.py discord_bot.py
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
 ```bash
 # macOS / Linux
-.venv/bin/python -m py_compile router.py queue_db.py mcp_gateway.py worker.py discord_bot.py
+.venv/bin/python -m py_compile guardrails.py router.py queue_db.py mcp_gateway.py worker.py discord_bot.py
 .venv/bin/python -m unittest discover -s tests -v
 ```
 

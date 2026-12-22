@@ -1,10 +1,25 @@
+import importlib
 import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-import mcp_gateway
 import queue_db
+
+_IMPORT_TMP = tempfile.TemporaryDirectory()
+_PREV_IMPORT_DB = os.environ.get("QUEUE_DB_PATH")
+os.environ["QUEUE_DB_PATH"] = str(Path(_IMPORT_TMP.name) / "import_isolated.db")
+queue_db.reload_db_path()
+try:
+    import mcp_gateway
+finally:
+    if _PREV_IMPORT_DB is None:
+        os.environ.pop("QUEUE_DB_PATH", None)
+    else:
+        os.environ["QUEUE_DB_PATH"] = _PREV_IMPORT_DB
+    queue_db.reload_db_path()
+    _IMPORT_TMP.cleanup()
 
 
 class TestMCPGateway(unittest.TestCase):
@@ -70,6 +85,61 @@ class TestMCPGateway(unittest.TestCase):
         cancel_resp = mcp_gateway.cancel_task(tid)
         self.assertEqual(cancel_resp, {"task_id": tid, "cancelled": True})
         self.assertEqual(mcp_gateway.get_task_status(tid)["status"], "cancelling")
+
+    def test_enqueue_task_enforces_guardrails_and_workspace_root(self) -> None:
+        ws = Path(self._tmpdir.name) / "ws"
+        sub = ws / "app"
+        outside = Path(self._tmpdir.name) / "outside"
+        sub.mkdir(parents=True)
+        outside.mkdir(parents=True)
+
+        with patch.dict(
+            os.environ,
+            {"WORKSPACE_ROOT": str(ws), "GUARDRAILS_PROMPT_CHECK": "1"},
+            clear=False,
+        ):
+            blocked = mcp_gateway.enqueue_task(r"reg delete HKLM\Software\Foo")
+            self.assertTrue(blocked.get("blocked"))
+            self.assertIn("error", blocked)
+            self.assertEqual(mcp_gateway.list_tasks(), [])
+
+            escaped = mcp_gateway.enqueue_task("hello", workdir=str(outside))
+            self.assertTrue(escaped.get("blocked"))
+            self.assertIn("error", escaped)
+            self.assertEqual(mcp_gateway.list_tasks(), [])
+
+            ok = mcp_gateway.enqueue_task("hello", workdir="app")
+            self.assertEqual(ok["status"], "pending")
+            saved = mcp_gateway.get_task_status(ok["task_id"])
+            self.assertEqual(saved["workdir"], str(sub.resolve()))
+
+    def test_finish_task_preserves_accepted_cancellation(self) -> None:
+        tid = mcp_gateway.enqueue_task("will be cancelled")["task_id"]
+        claimed = mcp_gateway.claim_next_task()
+        self.assertEqual(claimed["id"], tid)
+
+        self.assertTrue(mcp_gateway.cancel_task(tid)["cancelled"])
+        self.assertEqual(mcp_gateway.get_task_status(tid)["status"], "cancelling")
+
+        res = mcp_gateway.finish_task(tid, "done", result="late completion")
+        self.assertEqual(res, {"task_id": tid, "status": "cancelled"})
+        self.assertEqual(mcp_gateway.get_task_status(tid)["status"], "cancelled")
+
+    def test_import_does_not_initialize_real_db(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sentinel_db = Path(td) / "should_not_exist.db"
+            prev = os.environ.get("QUEUE_DB_PATH")
+            os.environ["QUEUE_DB_PATH"] = str(sentinel_db)
+            queue_db.reload_db_path()
+            try:
+                importlib.reload(mcp_gateway)
+                self.assertFalse(sentinel_db.exists())
+            finally:
+                if prev is None:
+                    os.environ.pop("QUEUE_DB_PATH", None)
+                else:
+                    os.environ["QUEUE_DB_PATH"] = prev
+                queue_db.reload_db_path()
 
 
 if __name__ == "__main__":

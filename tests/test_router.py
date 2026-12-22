@@ -1,6 +1,7 @@
 import json
 import os
 import subprocess
+import time
 import unittest
 from unittest.mock import patch
 
@@ -213,6 +214,47 @@ class TestRouter(unittest.TestCase):
         decision = router.route_task(prompt, router_config=self.cfg)
         self.assertEqual(decision.tier, "medium")
         self.assertEqual(decision.confidence, "low")
+
+    def test_orchestrator_heuristic_linear_time_no_catastrophic_backtracking(self) -> None:
+        adversarial = "implement x and " * 1000
+        start = time.perf_counter()
+        router.classify_heuristic(adversarial)
+        elapsed = time.perf_counter() - start
+        self.assertLess(elapsed, 0.2, f"Heuristic took too long: {elapsed:.3f}s")
+
+        self.assertEqual(
+            router.route_task("implement auth and add tests", router_config=self.cfg).tier,
+            "orchestrator",
+        )
+        self.assertEqual(
+            router.route_task("plan and implement the queue", router_config=self.cfg).tier,
+            "orchestrator",
+        )
+
+    def test_short_explicit_multifile_routes_to_orchestrator_not_simple(self) -> None:
+        self.assertEqual(
+            router.route_task("Do a repo-wide cleanup", router_config=self.cfg).tier,
+            "orchestrator",
+        )
+        self.assertEqual(
+            router.route_task("Refactor auth", router_config=self.cfg).tier,
+            "orchestrator",
+        )
+        self.assertEqual(
+            router.route_task("What is microservices architecture?", router_config=self.cfg).tier,
+            "simple",
+        )
+
+    def test_extract_json_object_handles_deep_nesting_recursion_error(self) -> None:
+        deep_arr = "[" * 5000 + "]" * 5000
+        deep_obj = "{" * 5000 + "}" * 5000
+        self.assertIsNone(router._extract_json_object(deep_arr))
+        self.assertIsNone(router._extract_json_object(deep_obj))
+
+        outer = json.dumps({"status": "SUCCESS", "response": deep_obj})
+        proc = subprocess.CompletedProcess(args=["agy"], returncode=0, stdout=outer, stderr="")
+        with patch("router.subprocess.run", return_value=proc):
+            self.assertIsNone(router.classify_with_llm("test", "agy.exe", self.cfg))
 
 
 if __name__ == "__main__":
