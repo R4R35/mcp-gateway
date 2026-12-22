@@ -8,6 +8,12 @@ from pathlib import Path
 DB_PATH = Path(os.environ.get("QUEUE_DB_PATH") or (Path(__file__).parent / "queue.db"))
 
 
+def reload_db_path() -> Path:
+    global DB_PATH
+    DB_PATH = Path(os.environ.get("QUEUE_DB_PATH") or (Path(__file__).parent / "queue.db"))
+    return DB_PATH
+
+
 def get_conn() -> sqlite3.Connection:
     conn = sqlite3.connect(DB_PATH, timeout=10.0)
     conn.row_factory = sqlite3.Row
@@ -23,6 +29,15 @@ def _transaction() -> Iterator[sqlite3.Connection]:
             yield conn
 
 
+OPTIONAL_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("model", "TEXT"),
+    ("effort", "TEXT"),
+    ("conversation_id", "TEXT"),
+    ("tokens_used", "INTEGER"),
+    ("source", "TEXT"),
+)
+
+
 def init_db() -> None:
     with _transaction() as conn:
         conn.execute("""
@@ -34,22 +49,43 @@ def init_db() -> None:
                 result TEXT,
                 error TEXT,
                 created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
+                updated_at TEXT NOT NULL,
+                model TEXT,
+                effort TEXT,
+                conversation_id TEXT,
+                tokens_used INTEGER,
+                source TEXT
             )
         """)
+        existing_cols = {
+            row["name"] for row in conn.execute("PRAGMA table_info(tasks)").fetchall()
+        }
+        for col_name, col_type in OPTIONAL_COLUMNS:
+            if col_name not in existing_cols:
+                conn.execute(f"ALTER TABLE tasks ADD COLUMN {col_name} {col_type}")
 
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def enqueue(prompt: str, workdir: str | None = None) -> int:
+def enqueue(
+    prompt: str,
+    workdir: str | None = None,
+    *,
+    model: str | None = None,
+    effort: str | None = None,
+    conversation_id: str | None = None,
+    source: str | None = None,
+) -> int:
     now = _now()
     with _transaction() as conn:
         cur = conn.execute(
-            "INSERT INTO tasks (prompt, workdir, status, created_at, updated_at) "
-            "VALUES (?, ?, 'pending', ?, ?)",
-            (prompt, workdir, now, now),
+            "INSERT INTO tasks ("
+            "prompt, workdir, status, created_at, updated_at, "
+            "model, effort, conversation_id, source"
+            ") VALUES (?, ?, 'pending', ?, ?, ?, ?, ?, ?)",
+            (prompt, workdir, now, now, model, effort, conversation_id, source),
         )
         return int(cur.lastrowid)
 
@@ -80,11 +116,17 @@ def finish_task(
     status: str,
     result: str | None = None,
     error: str | None = None,
+    *,
+    conversation_id: str | None = None,
+    tokens_used: int | None = None,
 ) -> None:
     with _transaction() as conn:
         conn.execute(
-            "UPDATE tasks SET status = ?, result = ?, error = ?, updated_at = ? WHERE id = ?",
-            (status, result, error, _now(), task_id),
+            "UPDATE tasks SET status = ?, result = ?, error = ?, updated_at = ?, "
+            "conversation_id = COALESCE(?, conversation_id), "
+            "tokens_used = COALESCE(?, tokens_used) "
+            "WHERE id = ?",
+            (status, result, error, _now(), conversation_id, tokens_used, task_id),
         )
 
 
@@ -93,12 +135,17 @@ def finish_task_if_running(
     status: str,
     result: str | None = None,
     error: str | None = None,
+    *,
+    conversation_id: str | None = None,
+    tokens_used: int | None = None,
 ) -> bool:
     with _transaction() as conn:
         cur = conn.execute(
-            "UPDATE tasks SET status = ?, result = ?, error = ?, updated_at = ? "
+            "UPDATE tasks SET status = ?, result = ?, error = ?, updated_at = ?, "
+            "conversation_id = COALESCE(?, conversation_id), "
+            "tokens_used = COALESCE(?, tokens_used) "
             "WHERE id = ? AND status = 'running'",
-            (status, result, error, _now(), task_id),
+            (status, result, error, _now(), conversation_id, tokens_used, task_id),
         )
         return cur.rowcount > 0
 
