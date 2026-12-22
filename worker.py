@@ -7,6 +7,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -19,6 +20,7 @@ except ImportError:
         return False
 
 import queue_db
+import router
 
 MAX_ARG_PROMPT_LEN = 20_000
 POLL_WAIT_SLICE_SEC = 0.2
@@ -38,6 +40,8 @@ class WorkerConfig:
     skip_permissions: bool = False
     use_shared_server: bool = False
     recover_running: bool = False
+    smart_router: bool = True
+    router_llm_fallback: bool = False
     once: bool = False
 
 
@@ -49,6 +53,7 @@ class TaskRunResult:
     conversation_id: str | None = None
     tokens_used: int | None = None
     elapsed_sec: float = 0.0
+    cancelled: bool = False
 
 
 def _env_flag(name: str) -> bool:
@@ -242,6 +247,9 @@ def run_task_with_agy(
     config: WorkerConfig,
     stop_event: threading.Event | None = None,
     agy_bin: str | None = None,
+    resolved_model: str | None = None,
+    cancel_check: Callable[[], bool] | None = None,
+    cancel_poll_interval: float = 0.5,
 ) -> TaskRunResult:
     started = time.monotonic()
 
@@ -265,7 +273,7 @@ def run_task_with_agy(
         cwd = workdir_raw
 
     prompt = str(task["prompt"])
-    task_model = (task.get("model") or "").strip() or None
+    task_model = (resolved_model or "").strip() or (task.get("model") or "").strip() or None
     task_effort = (task.get("effort") or "").strip() or None
     task_conv = (task.get("conversation_id") or "").strip() or None
     cmd, stdin_text = build_agy_command(
@@ -327,7 +335,9 @@ def run_task_with_agy(
     stderr_thread.start()
 
     deadline = (started + config.timeout) if config.timeout > 0 else None
+    next_cancel_check = started
     timed_out = False
+    cancelled = False
 
     while True:
         if stop_event is not None and stop_event.is_set():
@@ -335,6 +345,13 @@ def run_task_with_agy(
             stdout_thread.join(timeout=2.0)
             stderr_thread.join(timeout=2.0)
             raise InterruptedError("Worker shutdown requested while task was running.")
+
+        if cancel_check is not None and time.monotonic() >= next_cancel_check:
+            next_cancel_check = time.monotonic() + max(0.05, cancel_poll_interval)
+            if cancel_check():
+                cancelled = True
+                terminate_process_tree(proc)
+                break
 
         if result_event.is_set() or proc.poll() is not None:
             break
@@ -349,7 +366,7 @@ def run_task_with_agy(
         else:
             time.sleep(POLL_WAIT_SLICE_SEC)
 
-    if result_event.is_set() and proc.poll() is None:
+    if not cancelled and result_event.is_set() and proc.poll() is None:
         try:
             proc.wait(timeout=max(0.0, config.exit_grace))
         except subprocess.TimeoutExpired:
@@ -359,6 +376,13 @@ def run_task_with_agy(
     stderr_thread.join(timeout=2.0)
 
     elapsed = time.monotonic() - started
+    if cancelled:
+        return TaskRunResult(
+            ok=False,
+            error="Cancelled by user.",
+            elapsed_sec=elapsed,
+            cancelled=True,
+        )
     if timed_out:
         return TaskRunResult(
             ok=False,
@@ -474,6 +498,19 @@ def parse_args(argv: list[str] | None = None) -> WorkerConfig:
         default=_env_flag("WORKER_RECOVER_RUNNING"),
         help="Requeue any tasks stuck in 'running' status on startup (env: WORKER_RECOVER_RUNNING=1).",
     )
+    smart_router_default = router._env_flag("WORKER_SMART_ROUTER", default=True)
+    parser.add_argument(
+        "--smart-router",
+        action=argparse.BooleanOptionalAction,
+        default=smart_router_default,
+        help="Auto-select the cheapest capable model for tasks without an explicit model (env: WORKER_SMART_ROUTER).",
+    )
+    parser.add_argument(
+        "--router-llm-fallback",
+        action="store_true",
+        default=_env_flag("ROUTER_LLM_FALLBACK"),
+        help="Allow an optional cheap LLM tie-breaker when heuristic confidence is low (env: ROUTER_LLM_FALLBACK=1).",
+    )
     parser.add_argument(
         "--once",
         action="store_true",
@@ -493,6 +530,8 @@ def parse_args(argv: list[str] | None = None) -> WorkerConfig:
         skip_permissions=ns.skip_permissions,
         use_shared_server=ns.use_shared_server,
         recover_running=ns.recover_running,
+        smart_router=bool(ns.smart_router),
+        router_llm_fallback=bool(ns.router_llm_fallback),
         once=ns.once,
     )
 
@@ -524,10 +563,23 @@ def main(argv: list[str] | None = None) -> int:
         recovered = queue_db.requeue_running_tasks()
         log(f"Recovered {recovered} stuck 'running' task(s) back to 'pending'.")
 
+    base_router_cfg = router.RouterConfig.from_env()
+    router_cfg = router.RouterConfig(
+        enabled=config.smart_router,
+        model_simple=base_router_cfg.model_simple,
+        model_medium=base_router_cfg.model_medium,
+        model_hard=base_router_cfg.model_hard,
+        model_orchestrator=base_router_cfg.model_orchestrator,
+        llm_fallback=config.router_llm_fallback,
+        classifier_model=base_router_cfg.classifier_model,
+        classifier_timeout=base_router_cfg.classifier_timeout,
+    )
+
     log(
         "started | "
         f"agy={agy_bin} | db={queue_db.DB_PATH} | "
         f"mode={config.mode or '<default>'} | model={config.model or '<default>'} | "
+        f"smart_router={router_cfg.enabled} | llm_fallback={router_cfg.llm_fallback} | "
         f"timeout={config.timeout}s | poll={config.poll_interval}s | "
         f"shared_server={config.use_shared_server}"
     )
@@ -545,12 +597,28 @@ def main(argv: list[str] | None = None) -> int:
             task_id = int(task["id"])
             log(f"task #{task_id} claimed: {_preview(str(task['prompt']), 100)}")
 
+            decision = router.route_task(
+                str(task["prompt"]),
+                workdir=task.get("workdir"),
+                requested_model=task.get("model"),
+                worker_model=config.model,
+                router_config=router_cfg,
+                agy_bin=agy_bin,
+            )
+            queue_db.update_task_routing(task_id, decision.model, decision.reason)
+            log(
+                f"task #{task_id} routed -> {decision.model or '<default>'} "
+                f"({decision.reason})"
+            )
+
             try:
                 outcome = run_task_with_agy(
                     task,
                     config,
                     stop_event=stop_event,
                     agy_bin=agy_bin,
+                    resolved_model=decision.model,
+                    cancel_check=lambda tid=task_id: queue_db.is_cancel_requested(tid),
                 )
             except InterruptedError:
                 requeued = queue_db.requeue_task(task_id)
@@ -560,6 +628,16 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 break
 
+            if outcome.cancelled:
+                updated = queue_db.mark_task_cancelled(task_id, error=outcome.error)
+                log(
+                    f"task #{task_id} cancelled in {outcome.elapsed_sec:.2f}s "
+                    f"(db_updated={updated})"
+                )
+                if config.once:
+                    break
+                continue
+
             status = "done" if outcome.ok else "failed"
             updated = queue_db.finish_task_if_running(
                 task_id,
@@ -568,6 +646,8 @@ def main(argv: list[str] | None = None) -> int:
                 error=None if outcome.ok else outcome.error,
                 conversation_id=outcome.conversation_id,
                 tokens_used=outcome.tokens_used,
+                routed_model=decision.model,
+                route_reason=decision.reason,
             )
 
             conv_part = f" conv={outcome.conversation_id}" if outcome.conversation_id else ""

@@ -13,7 +13,11 @@ def enqueue_task(
     effort: str = "",
     conversation_id: str = "",
 ) -> dict:
-    """Enqueue a new task into the queue."""
+    """Enqueue a new task into the queue.
+
+    `model` accepts 'auto' (Smart Router), short aliases (hydrogen, helium, carbon,
+    neon, orchestrator, sonnet, opus), or any full `agy` model ID.
+    """
     task_id = queue_db.enqueue(
         prompt=prompt,
         workdir=workdir.strip() or None,
@@ -43,7 +47,7 @@ def list_tasks(limit: int = 20, status: str = "") -> list[dict]:
 
 @mcp.tool()
 def cancel_task(task_id: int) -> dict:
-    """Cancel a task that is still in 'pending' status."""
+    """Cancel a 'pending' task or request cancellation of a 'running' task."""
     ok = queue_db.cancel_task(task_id)
     return {"task_id": task_id, "cancelled": ok}
 

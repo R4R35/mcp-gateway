@@ -16,6 +16,7 @@ from discord import app_commands
 from dotenv import load_dotenv
 
 import queue_db
+import router
 
 MAX_DISCORD_CHUNK = 1900
 MAX_INLINE_RESULT = 6000
@@ -23,12 +24,19 @@ MAX_INLINE_RESULT = 6000
 STATUS_EMOJI: dict[str, str] = {
     "pending": "⏳",
     "running": "⚙️",
+    "cancelling": "🛑",
     "done": "✅",
     "failed": "❌",
     "cancelled": "🚫",
 }
 
+AUTO_STOP_EMOJI = "🛑"
+AUTO_RETRY_EMOJI = "🔄"
+STOP_EMOJIS = frozenset({"🛑", "⛔"})
+RETRY_EMOJIS = frozenset({"🔄"})
+
 CURATED_MODELS: tuple[tuple[str, str], ...] = (
+    ("auto", "Smart Router — auto-pick cheapest capable model"),
     ("gemini-4-hydrogen-low", "Fast & cheap (simple tasks)"),
     ("gemini-4-hydrogen-medium", "Balanced speed & quality"),
     ("gemini-4-carbon-medium", "Stronger coding & reasoning"),
@@ -38,6 +46,7 @@ CURATED_MODELS: tuple[tuple[str, str], ...] = (
 )
 
 _CONV_ID_RE = re.compile(r"conv:\s*`([^`\s]+)`")
+_TASK_ID_RE = re.compile(r"\*\*Task #(\d+)\*\*")
 _FENCE_RE = re.compile(r"^```([a-zA-Z0-9_+-]*)")
 
 
@@ -186,14 +195,35 @@ def extract_conversation_id_from_message(content: str) -> str | None:
     return match.group(1) if match else None
 
 
+def extract_task_id_from_message(content: str) -> int | None:
+    if not content:
+        return None
+    match = _TASK_ID_RE.search(content)
+    return int(match.group(1)) if match else None
+
+
+def classify_reaction_action(emoji: str) -> str | None:
+    if emoji in STOP_EMOJIS:
+        return "stop"
+    if emoji in RETRY_EMOJIS:
+        return "retry"
+    return None
+
+
 def format_task_header(task: dict) -> str:
     task_id = task["id"]
     status = str(task.get("status") or "unknown")
     emoji = STATUS_EMOJI.get(status, "•")
     parts = [f"{emoji} **Task #{task_id}** (`{status}`)"]
 
-    if task.get("model"):
-        parts.append(f"model: `{task['model']}`")
+    display_model = task.get("routed_model") or task.get("model")
+    if display_model:
+        route_reason = str(task.get("route_reason") or "")
+        if route_reason.startswith("auto:"):
+            route_tag = route_reason.split(" ", 1)[0]
+            parts.append(f"model: `{display_model}` (`{route_tag}`)")
+        else:
+            parts.append(f"model: `{display_model}`")
     if task.get("effort"):
         parts.append(f"effort: `{task['effort']}`")
     if task.get("tokens_used") is not None:
@@ -351,6 +381,20 @@ class GatewayBot(discord.Client):
             f"message_content_intent={self.config.message_content_intent}"
         )
 
+    async def _safe_add_reaction(self, message: discord.Message, emoji: str) -> None:
+        try:
+            await message.add_reaction(emoji)
+        except (discord.HTTPException, AttributeError):
+            pass
+
+    async def _safe_remove_own_reaction(self, message: discord.Message, emoji: str) -> None:
+        if self.user is None:
+            return
+        try:
+            await message.remove_reaction(emoji, self.user)
+        except (discord.HTTPException, AttributeError):
+            pass
+
     async def _deliver_final_task(
         self,
         status_message: discord.Message,
@@ -359,6 +403,8 @@ class GatewayBot(discord.Client):
     ) -> None:
         header = format_task_header(task)
         status = task.get("status")
+
+        await self._safe_remove_own_reaction(status_message, AUTO_STOP_EMOJI)
 
         if status == "done":
             body = (task.get("result") or "(empty response)").strip()
@@ -369,26 +415,23 @@ class GatewayBot(discord.Client):
 
         if not body:
             await status_message.edit(content=header)
-            return
-
-        combined = f"{header}\n\n{body}"
-        if len(combined) <= MAX_DISCORD_CHUNK:
-            await status_message.edit(content=combined)
-            return
-
-        if len(body) <= MAX_INLINE_RESULT:
+        elif len(f"{header}\n\n{body}") <= MAX_DISCORD_CHUNK:
+            await status_message.edit(content=f"{header}\n\n{body}")
+        elif len(body) <= MAX_INLINE_RESULT:
             await status_message.edit(content=header)
             for chunk in split_discord_message(body, MAX_DISCORD_CHUNK):
                 await channel.send(chunk)
-            return
+        else:
+            preview = _preview(body, 300)
+            filename = f"task_{task['id']}_result.md"
+            file_obj = discord.File(io.BytesIO(body.encode("utf-8")), filename=filename)
+            await status_message.edit(
+                content=f"{header}\n\nResult is {len(body)} chars; attached as `{filename}`.\n> {preview}"
+            )
+            await channel.send(file=file_obj)
 
-        preview = _preview(body, 300)
-        filename = f"task_{task['id']}_result.md"
-        file_obj = discord.File(io.BytesIO(body.encode("utf-8")), filename=filename)
-        await status_message.edit(
-            content=f"{header}\n\nResult is {len(body)} chars; attached as `{filename}`.\n> {preview}"
-        )
-        await channel.send(file=file_obj)
+        if status in ("failed", "cancelled"):
+            await self._safe_add_reaction(status_message, AUTO_RETRY_EMOJI)
 
     async def _watch_task(
         self,
@@ -480,6 +523,7 @@ class GatewayBot(discord.Client):
             initial = format_task_header(task or {"id": task_id, "status": "pending"})
             await interaction.response.send_message(initial)
             status_msg = await interaction.original_response()
+            await self._safe_add_reaction(status_msg, AUTO_STOP_EMOJI)
             assert interaction.channel is not None
             self._track_watcher(self._watch_task(task_id, status_msg, interaction.channel))
 
@@ -511,6 +555,7 @@ class GatewayBot(discord.Client):
             status=[
                 app_commands.Choice(name="pending", value="pending"),
                 app_commands.Choice(name="running", value="running"),
+                app_commands.Choice(name="cancelling", value="cancelling"),
                 app_commands.Choice(name="done", value="done"),
                 app_commands.Choice(name="failed", value="failed"),
                 app_commands.Choice(name="cancelled", value="cancelled"),
@@ -539,8 +584,9 @@ class GatewayBot(discord.Client):
             for row in rows:
                 emoji = STATUS_EMOJI.get(str(row.get("status") or ""), "•")
                 extra = []
-                if row.get("model"):
-                    extra.append(row["model"])
+                display_model = row.get("routed_model") or row.get("model")
+                if display_model:
+                    extra.append(display_model)
                 if row.get("tokens_used") is not None:
                     extra.append(f"{row['tokens_used']} tok")
                 meta = f" ({', '.join(extra)})" if extra else ""
@@ -556,7 +602,10 @@ class GatewayBot(discord.Client):
             for extra_chunk in chunks[1:]:
                 await interaction.channel.send(extra_chunk)
 
-        @self.tree.command(name="cancel", description="Cancel a pending task.")
+        @self.tree.command(
+            name="cancel",
+            description="Cancel a pending task or stop a running task.",
+        )
         @app_commands.describe(task_id="Numeric task ID to cancel.")
         async def cancel_cmd(interaction: discord.Interaction, task_id: int) -> None:
             if not self.is_authorized(interaction):
@@ -565,12 +614,50 @@ class GatewayBot(discord.Client):
 
             cancelled = await asyncio.to_thread(queue_db.cancel_task, task_id)
             if cancelled:
-                await interaction.response.send_message(f"🚫 Task `#{task_id}` cancelled.")
+                updated = await asyncio.to_thread(queue_db.get_task, task_id)
+                if updated and updated.get("status") == "cancelling":
+                    await interaction.response.send_message(
+                        f"🛑 Cancellation requested for running task `#{task_id}`..."
+                    )
+                else:
+                    await interaction.response.send_message(f"🚫 Task `#{task_id}` cancelled.")
             else:
                 await interaction.response.send_message(
-                    f"Task `#{task_id}` could not be cancelled (not found or no longer `pending`).",
+                    f"Task `#{task_id}` could not be cancelled (not found or no longer active).",
                     ephemeral=True,
                 )
+
+        @self.tree.command(
+            name="route",
+            description="Preview which model the Smart Router would choose (0 tokens).",
+        )
+        @app_commands.describe(
+            prompt="Prompt text to classify.",
+            workdir="Optional working directory hint.",
+        )
+        async def route_cmd(
+            interaction: discord.Interaction,
+            prompt: str,
+            workdir: str | None = None,
+        ) -> None:
+            if not self.is_authorized(interaction):
+                await interaction.response.send_message("Not authorized.", ephemeral=True)
+                return
+
+            decision = router.route_task(
+                prompt,
+                workdir=workdir,
+                requested_model="auto",
+                router_config=router.RouterConfig.from_env(),
+            )
+            await interaction.response.send_message(
+                f"🧭 **Smart Route preview** (0 tokens)\n"
+                f"• **Tier:** `{decision.tier}`\n"
+                f"• **Model:** `{decision.model or '<default>'}`\n"
+                f"• **Confidence:** `{decision.confidence}`\n"
+                f"• **Reason:** `{decision.reason}`",
+                ephemeral=True,
+            )
 
         @self.tree.command(name="models", description="Show curated Antigravity model IDs.")
         async def models_cmd(interaction: discord.Interaction) -> None:
@@ -578,10 +665,12 @@ class GatewayBot(discord.Client):
                 await interaction.response.send_message("Not authorized.", ephemeral=True)
                 return
 
+            aliases = ", ".join(f"`{k}`" for k in router.MODEL_ALIASES)
             lines = ["**Available Antigravity models (common presets):**"]
             for model_id, desc in CURATED_MODELS:
                 lines.append(f"• `{model_id}` — {desc}")
-            lines.append("\nYou can also pass any model ID returned by `agy models`.")
+            lines.append(f"\n**Short aliases:** `auto`, {aliases}")
+            lines.append("You can also pass any model ID returned by `agy models`.")
             await interaction.response.send_message("\n".join(lines), ephemeral=True)
 
     async def on_message(self, message: discord.Message) -> None:
@@ -646,7 +735,90 @@ class GatewayBot(discord.Client):
             format_task_header(task or {"id": task_id, "status": "pending"}),
             mention_author=False,
         )
+        await self._safe_add_reaction(status_msg, AUTO_STOP_EMOJI)
         self._track_watcher(self._watch_task(task_id, status_msg, message.channel))
+
+    async def on_raw_reaction_add(self, payload: discord.RawReactionActionEvent) -> None:
+        if self.user is not None and payload.user_id == self.user.id:
+            return
+        if payload.user_id not in self.config.allowed_user_ids:
+            return
+
+        action = classify_reaction_action(str(payload.emoji))
+        if action is None:
+            return
+
+        channel = self.get_channel(payload.channel_id)
+        if channel is None:
+            try:
+                channel = await self.fetch_channel(payload.channel_id)
+            except discord.HTTPException:
+                return
+
+        if self.config.allowed_channel_ids and not _channel_matches(
+            channel, self.config.allowed_channel_ids
+        ):
+            return
+
+        try:
+            message = await channel.fetch_message(payload.message_id)
+        except (discord.HTTPException, AttributeError):
+            return
+
+        if self.user is None or message.author.id != self.user.id:
+            return
+
+        task_id = extract_task_id_from_message(message.content)
+        if task_id is None:
+            return
+
+        if action == "stop":
+            cancelled = await asyncio.to_thread(queue_db.cancel_task, task_id)
+            if cancelled:
+                log(f"cancel requested via reaction for task #{task_id} by user={payload.user_id}")
+                updated = await asyncio.to_thread(queue_db.get_task, task_id)
+                if updated and updated.get("status") in ("cancelling", "cancelled"):
+                    try:
+                        await message.edit(content=format_task_header(updated))
+                    except discord.HTTPException:
+                        pass
+            return
+
+        if action == "retry":
+            orig = await asyncio.to_thread(queue_db.get_task, task_id)
+            if not orig:
+                return
+
+            resolved_workdir, err = validate_workdir(
+                orig.get("workdir"), self.config.default_workdir, self.config.allowed_workdirs
+            )
+            if err:
+                try:
+                    await message.reply(f"❌ Cannot retry: {err}", mention_author=False)
+                except discord.HTTPException:
+                    pass
+                return
+
+            new_task_id = await asyncio.to_thread(
+                queue_db.enqueue,
+                str(orig["prompt"]),
+                resolved_workdir,
+                model=orig.get("model"),
+                effort=orig.get("effort"),
+                source="discord",
+            )
+            log(
+                f"retried task #{task_id} -> #{new_task_id} via reaction "
+                f"by user={payload.user_id}"
+            )
+            new_task = await asyncio.to_thread(queue_db.get_task, new_task_id)
+            header = format_task_header(new_task or {"id": new_task_id, "status": "pending"})
+            try:
+                status_msg = await message.reply(header, mention_author=False)
+            except discord.HTTPException:
+                status_msg = await channel.send(header)
+            await self._safe_add_reaction(status_msg, AUTO_STOP_EMOJI)
+            self._track_watcher(self._watch_task(new_task_id, status_msg, channel))
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
