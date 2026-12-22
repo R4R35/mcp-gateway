@@ -19,12 +19,14 @@ except ImportError:
     def load_dotenv(*_args: object, **_kwargs: object) -> bool:
         return False
 
+import guardrails
 import queue_db
 import router
 
 MAX_ARG_PROMPT_LEN = 20_000
 POLL_WAIT_SLICE_SEC = 0.2
 SUCCESS_STATUSES = {"", "SUCCESS", "OK", "COMPLETED"}
+_POPEN_CLS = subprocess.Popen
 
 
 @dataclass(frozen=True)
@@ -42,6 +44,11 @@ class WorkerConfig:
     recover_running: bool = False
     smart_router: bool = True
     router_llm_fallback: bool = False
+    workspace_root: str | None = None
+    guardrails_enabled: bool = True
+    strict_sandbox: bool = True
+    required_user: str | None = None
+    check_security: bool = False
     once: bool = False
 
 
@@ -118,7 +125,7 @@ def try_parse_agy_json(text: str) -> dict | None:
         return None
     try:
         obj = json.loads(stripped)
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, RecursionError):
         return None
     if not isinstance(obj, dict) or "status" not in obj:
         return None
@@ -176,18 +183,9 @@ def terminate_process_tree(proc: subprocess.Popen[str]) -> None:
     if proc.poll() is not None:
         return
 
-    try:
-        proc.terminate()
-    except OSError:
-        return
-
-    try:
-        proc.wait(timeout=2.0)
-        return
-    except subprocess.TimeoutExpired:
-        pass
-
-    if os.name == "nt":
+    is_real_popen = isinstance(proc, _POPEN_CLS)
+    if is_real_popen and os.name == "nt":
+        # Kill the full tree BEFORE terminating the parent so child PID links remain intact.
         try:
             subprocess.run(
                 ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
@@ -197,7 +195,59 @@ def terminate_process_tree(proc: subprocess.Popen[str]) -> None:
             )
         except Exception:
             pass
+        try:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            pass
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                pass
+        return
 
+    if is_real_popen and os.name != "nt" and hasattr(os, "killpg"):
+        sigterm = getattr(signal, "SIGTERM", 15)
+        sigkill = getattr(signal, "SIGKILL", 9)
+        try:
+            os.killpg(proc.pid, sigterm)
+        except (ProcessLookupError, PermissionError, OSError):
+            try:
+                proc.terminate()
+            except OSError:
+                return
+        try:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            pass
+        # Always send SIGKILL to the owned process group if any descendant may linger.
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, sigkill)
+            except (ProcessLookupError, PermissionError, OSError):
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                pass
+        return
+
+    try:
+        proc.terminate()
+    except OSError:
+        return
+    try:
+        proc.wait(timeout=2.0)
+        return
+    except subprocess.TimeoutExpired:
+        pass
     if proc.poll() is None:
         try:
             proc.kill()
@@ -261,18 +311,32 @@ def run_task_with_agy(
             elapsed_sec=time.monotonic() - started,
         )
 
-    workdir_raw = (task.get("workdir") or "").strip()
-    cwd: str | None = None
-    if workdir_raw:
-        if not Path(workdir_raw).is_dir():
-            return TaskRunResult(
-                ok=False,
-                error=f"Working directory does not exist: {workdir_raw}",
-                elapsed_sec=time.monotonic() - started,
-            )
-        cwd = workdir_raw
-
     prompt = str(task["prompt"])
+    guardrail_cfg = guardrails.GuardrailConfig.from_env()
+    verdict = guardrails.check_prompt_guardrails(
+        prompt,
+        enabled=config.guardrails_enabled,
+        extra_deny_patterns=guardrail_cfg.extra_deny_patterns,
+    )
+    if not verdict.allowed:
+        return TaskRunResult(
+            ok=False,
+            error=verdict.reason,
+            elapsed_sec=time.monotonic() - started,
+        )
+
+    ws_root = Path(config.workspace_root) if config.workspace_root else None
+    cwd, wd_err = guardrails.resolve_task_workdir(
+        task.get("workdir"),
+        workspace_root=ws_root,
+    )
+    if wd_err:
+        return TaskRunResult(
+            ok=False,
+            error=wd_err,
+            elapsed_sec=time.monotonic() - started,
+        )
+
     task_model = (resolved_model or "").strip() or (task.get("model") or "").strip() or None
     task_effort = (task.get("effort") or "").strip() or None
     task_conv = (task.get("conversation_id") or "").strip() or None
@@ -285,18 +349,22 @@ def run_task_with_agy(
         conversation_id=task_conv,
     )
 
+    popen_kwargs: dict[str, object] = {
+        "cwd": cwd,
+        "env": guardrails.build_sanitized_subprocess_env(),
+        "stdin": subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "bufsize": 1,
+    }
+    if os.name != "nt":
+        popen_kwargs["start_new_session"] = True
+
     try:
-        proc = subprocess.Popen(
-            cmd,
-            cwd=cwd,
-            stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            bufsize=1,
-        )
+        proc = subprocess.Popen(cmd, **popen_kwargs)  # type: ignore[arg-type]
     except Exception as exc:
         return TaskRunResult(
             ok=False,
@@ -339,41 +407,48 @@ def run_task_with_agy(
     timed_out = False
     cancelled = False
 
-    while True:
-        if stop_event is not None and stop_event.is_set():
-            terminate_process_tree(proc)
-            stdout_thread.join(timeout=2.0)
-            stderr_thread.join(timeout=2.0)
-            raise InterruptedError("Worker shutdown requested while task was running.")
+    try:
+        while True:
+            if stop_event is not None and stop_event.is_set():
+                terminate_process_tree(proc)
+                raise InterruptedError("Worker shutdown requested while task was running.")
 
-        if cancel_check is not None and time.monotonic() >= next_cancel_check:
-            next_cancel_check = time.monotonic() + max(0.05, cancel_poll_interval)
-            if cancel_check():
-                cancelled = True
+            if cancel_check is not None and time.monotonic() >= next_cancel_check:
+                next_cancel_check = time.monotonic() + max(0.05, cancel_poll_interval)
+                try:
+                    cancel_requested = cancel_check()
+                except Exception as exc:
+                    log(f"Transient error checking cancellation status: {exc}")
+                    cancel_requested = False
+                if cancel_requested:
+                    cancelled = True
+                    terminate_process_tree(proc)
+                    break
+
+            if result_event.is_set() or proc.poll() is not None:
+                break
+
+            if deadline is not None and time.monotonic() >= deadline:
+                timed_out = True
                 terminate_process_tree(proc)
                 break
 
-        if result_event.is_set() or proc.poll() is not None:
-            break
+            if stop_event is not None:
+                stop_event.wait(POLL_WAIT_SLICE_SEC)
+            else:
+                time.sleep(POLL_WAIT_SLICE_SEC)
 
-        if deadline is not None and time.monotonic() >= deadline:
-            timed_out = True
-            terminate_process_tree(proc)
-            break
-
-        if stop_event is not None:
-            stop_event.wait(POLL_WAIT_SLICE_SEC)
-        else:
-            time.sleep(POLL_WAIT_SLICE_SEC)
-
-    if not cancelled and result_event.is_set() and proc.poll() is None:
-        try:
-            proc.wait(timeout=max(0.0, config.exit_grace))
-        except subprocess.TimeoutExpired:
-            terminate_process_tree(proc)
-
-    stdout_thread.join(timeout=2.0)
-    stderr_thread.join(timeout=2.0)
+        if not cancelled and result_event.is_set() and proc.poll() is None:
+            try:
+                proc.wait(timeout=max(0.0, config.exit_grace))
+            except subprocess.TimeoutExpired:
+                terminate_process_tree(proc)
+    except BaseException:
+        terminate_process_tree(proc)
+        raise
+    finally:
+        stdout_thread.join(timeout=2.0)
+        stderr_thread.join(timeout=2.0)
 
     elapsed = time.monotonic() - started
     if cancelled:
@@ -393,6 +468,11 @@ def run_task_with_agy(
     stdout_text = "\n".join(stdout_lines).strip()
     stderr_text = "\n".join(stderr_lines).strip()
     parsed = parsed_holder[0] if parsed_holder else try_parse_agy_json(stdout_text)
+    active_secrets = tuple(
+        s
+        for s in ((os.environ.get("DISCORD_BOT_TOKEN") or "").strip(),)
+        if s
+    )
 
     if parsed is not None:
         status = str(parsed.get("status", "")).upper()
@@ -403,9 +483,13 @@ def run_task_with_agy(
         tokens_used = total_tokens if isinstance(total_tokens, int) and not isinstance(total_tokens, bool) else None
         if status in SUCCESS_STATUSES:
             response = parsed.get("response")
+            clean_result = guardrails.redact_secrets(
+                "" if response is None else str(response).strip(),
+                extra_secrets=active_secrets,
+            )
             return TaskRunResult(
                 ok=True,
-                result="" if response is None else str(response).strip(),
+                result=clean_result,
                 conversation_id=conv_id_str,
                 tokens_used=tokens_used,
                 elapsed_sec=elapsed,
@@ -417,19 +501,31 @@ def run_task_with_agy(
             or stderr_text
             or f"agy returned status={status}"
         )
+        clean_err = guardrails.redact_secrets(
+            str(err_msg).strip(),
+            extra_secrets=active_secrets,
+        )
         return TaskRunResult(
             ok=False,
-            error=str(err_msg).strip(),
+            error=clean_err,
             conversation_id=conv_id_str,
             tokens_used=tokens_used,
             elapsed_sec=elapsed,
         )
 
     if proc.returncode == 0 and stdout_text:
-        return TaskRunResult(ok=True, result=stdout_text, elapsed_sec=elapsed)
+        return TaskRunResult(
+            ok=True,
+            result=guardrails.redact_secrets(stdout_text, extra_secrets=active_secrets),
+            elapsed_sec=elapsed,
+        )
 
     err_msg = stderr_text or stdout_text or f"agy exited with code {proc.returncode}"
-    return TaskRunResult(ok=False, error=err_msg, elapsed_sec=elapsed)
+    return TaskRunResult(
+        ok=False,
+        error=guardrails.redact_secrets(err_msg, extra_secrets=active_secrets),
+        elapsed_sec=elapsed,
+    )
 
 
 def parse_args(argv: list[str] | None = None) -> WorkerConfig:
@@ -474,11 +570,28 @@ def parse_args(argv: list[str] | None = None) -> WorkerConfig:
         default=os.environ.get("AGY_EFFORT") or None,
         help="Reasoning effort (none|low|medium|high|xhigh|max; env: AGY_EFFORT).",
     )
+    ws_default = (os.environ.get("WORKSPACE_ROOT") or "").strip() or None
+    parser.add_argument(
+        "--workspace-root",
+        default=ws_default,
+        help="Restrict all task workdirs inside this directory and auto-enable --sandbox (env: WORKSPACE_ROOT).",
+    )
+    sandbox_env_raw = (os.environ.get("AGY_SANDBOX") or "").strip()
+    if sandbox_env_raw:
+        sandbox_default = sandbox_env_raw.lower() in {"1", "true", "yes", "on"}
+    else:
+        sandbox_default = bool(ws_default)
     parser.add_argument(
         "--sandbox",
-        action="store_true",
-        default=_env_flag("AGY_SANDBOX"),
-        help="Run agy with --sandbox (env: AGY_SANDBOX=1).",
+        action=argparse.BooleanOptionalAction,
+        default=sandbox_default,
+        help="Run agy with --sandbox (auto-enabled when WORKSPACE_ROOT is set; env: AGY_SANDBOX).",
+    )
+    parser.add_argument(
+        "--guardrails",
+        action=argparse.BooleanOptionalAction,
+        default=guardrails._env_flag("GUARDRAILS_PROMPT_CHECK", default=True),
+        help="Enable first-layer prompt safety guardrails (env: GUARDRAILS_PROMPT_CHECK).",
     )
     parser.add_argument(
         "--skip-permissions",
@@ -512,6 +625,22 @@ def parse_args(argv: list[str] | None = None) -> WorkerConfig:
         help="Allow an optional cheap LLM tie-breaker when heuristic confidence is low (env: ROUTER_LLM_FALLBACK=1).",
     )
     parser.add_argument(
+        "--strict-sandbox",
+        action=argparse.BooleanOptionalAction,
+        default=guardrails._env_flag("WORKSPACE_STRICT_SANDBOX", default=True),
+        help="Fail closed if WORKSPACE_ROOT overlaps mcp-gateway/.env/queue.db, runs as Admin/root, disables --sandbox, or enables --skip-permissions (env: WORKSPACE_STRICT_SANDBOX).",
+    )
+    parser.add_argument(
+        "--require-os-user",
+        default=(os.environ.get("WORKER_REQUIRED_USER") or "").strip() or None,
+        help="Refuse to start unless running as this OS user account (env: WORKER_REQUIRED_USER).",
+    )
+    parser.add_argument(
+        "--check-security",
+        action="store_true",
+        help="Run sandbox security checks and exit without starting the worker loop.",
+    )
+    parser.add_argument(
         "--once",
         action="store_true",
         help="Process at most one pending task and exit.",
@@ -532,8 +661,54 @@ def parse_args(argv: list[str] | None = None) -> WorkerConfig:
         recover_running=ns.recover_running,
         smart_router=bool(ns.smart_router),
         router_llm_fallback=bool(ns.router_llm_fallback),
+        workspace_root=(ns.workspace_root or "").strip() or None,
+        guardrails_enabled=bool(ns.guardrails),
+        strict_sandbox=bool(ns.strict_sandbox),
+        required_user=(ns.require_os_user or "").strip() or None,
+        check_security=bool(ns.check_security),
         once=ns.once,
     )
+
+
+def validate_runtime_security(
+    config: WorkerConfig,
+    *,
+    gateway_dir: Path | None = None,
+    db_path: Path | None = None,
+) -> list[str]:
+    violations: list[str] = []
+
+    user_ok, current_user = guardrails.check_required_os_user(config.required_user)
+    if not user_ok:
+        violations.append(
+            f"Worker must run as OS user '{config.required_user}' (current: '{current_user}')."
+        )
+
+    if config.workspace_root:
+        _, ws_err = guardrails.validate_workspace_root(
+            config.workspace_root,
+            gateway_dir=gateway_dir,
+            db_path=db_path,
+        )
+        if ws_err:
+            violations.append(ws_err)
+
+        if config.strict_sandbox:
+            if not config.sandbox:
+                violations.append(
+                    "--sandbox is required when WORKSPACE_ROOT and strict sandbox are active."
+                )
+            if config.skip_permissions:
+                violations.append(
+                    "--skip-permissions is forbidden when WORKSPACE_ROOT and strict sandbox are active."
+                )
+            if guardrails.is_elevated_process():
+                violations.append(
+                    "Refusing to run worker as Administrator/root with strict sandbox enabled. "
+                    "Use a dedicated non-admin OS user."
+                )
+
+    return violations
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -541,6 +716,34 @@ def main(argv: list[str] | None = None) -> int:
     load_dotenv()
     queue_db.reload_db_path()
     config = parse_args(argv)
+
+    violations = validate_runtime_security(
+        config,
+        gateway_dir=Path(__file__).resolve().parent,
+        db_path=queue_db.DB_PATH,
+    )
+    if config.check_security:
+        _, current_user = guardrails.check_required_os_user(None)
+        log(
+            "security check | "
+            f"os_user={current_user} | elevated={guardrails.is_elevated_process()} | "
+            f"workspace_root={config.workspace_root or '<unrestricted>'} | "
+            f"sandbox={config.sandbox} | strict_sandbox={config.strict_sandbox} | "
+            f"skip_permissions={config.skip_permissions} | "
+            f"guardrails={config.guardrails_enabled} | "
+            f"required_user={config.required_user or '<any>'}"
+        )
+        if violations:
+            for item in violations:
+                log(f"SECURITY VIOLATION: {item}")
+            return 1
+        log("security check PASSED.")
+        return 0
+
+    if violations:
+        for item in violations:
+            log(f"SECURITY ERROR: {item}")
+        return 1
 
     agy_bin = find_agy_binary(config.agy_bin)
     if not agy_bin:
@@ -575,11 +778,20 @@ def main(argv: list[str] | None = None) -> int:
         classifier_timeout=base_router_cfg.classifier_timeout,
     )
 
+    if config.skip_permissions:
+        log(
+            "WARNING: --skip-permissions is enabled; pair it with WORKSPACE_ROOT "
+            "and OS-level isolation (e.g. a dedicated non-admin user)."
+        )
+
     log(
         "started | "
         f"agy={agy_bin} | db={queue_db.DB_PATH} | "
         f"mode={config.mode or '<default>'} | model={config.model or '<default>'} | "
         f"smart_router={router_cfg.enabled} | llm_fallback={router_cfg.llm_fallback} | "
+        f"workspace_root={config.workspace_root or '<unrestricted>'} | "
+        f"sandbox={config.sandbox} | strict_sandbox={config.strict_sandbox} | "
+        f"guardrails={config.guardrails_enabled} | "
         f"timeout={config.timeout}s | poll={config.poll_interval}s | "
         f"shared_server={config.use_shared_server}"
     )
@@ -621,10 +833,10 @@ def main(argv: list[str] | None = None) -> int:
                     cancel_check=lambda tid=task_id: queue_db.is_cancel_requested(tid),
                 )
             except InterruptedError:
-                requeued = queue_db.requeue_task(task_id)
+                final_status = queue_db.reconcile_interrupted_task(task_id)
                 log(
                     f"task #{task_id} interrupted during shutdown "
-                    f"(requeued={requeued})."
+                    f"(status={final_status})."
                 )
                 break
 
@@ -638,10 +850,10 @@ def main(argv: list[str] | None = None) -> int:
                     break
                 continue
 
-            status = "done" if outcome.ok else "failed"
-            updated = queue_db.finish_task_if_running(
+            desired_status = "done" if outcome.ok else "failed"
+            final_status = queue_db.complete_task(
                 task_id,
-                status=status,
+                status=desired_status,
                 result=outcome.result if outcome.ok else None,
                 error=None if outcome.ok else outcome.error,
                 conversation_id=outcome.conversation_id,
@@ -652,15 +864,20 @@ def main(argv: list[str] | None = None) -> int:
 
             conv_part = f" conv={outcome.conversation_id}" if outcome.conversation_id else ""
             tokens_part = f" tokens={outcome.tokens_used}" if outcome.tokens_used is not None else ""
-            if outcome.ok:
+            if final_status == "done":
                 log(
-                    f"task #{task_id} {status} in {outcome.elapsed_sec:.2f}s"
-                    f"{conv_part}{tokens_part} (db_updated={updated}): {_preview(outcome.result)}"
+                    f"task #{task_id} {final_status} in {outcome.elapsed_sec:.2f}s"
+                    f"{conv_part}{tokens_part}: {_preview(outcome.result)}"
+                )
+            elif final_status == "cancelled":
+                log(
+                    f"task #{task_id} cancelled during completion in {outcome.elapsed_sec:.2f}s"
+                    f"{conv_part}{tokens_part}"
                 )
             else:
                 log(
-                    f"task #{task_id} {status} in {outcome.elapsed_sec:.2f}s"
-                    f"{conv_part}{tokens_part} (db_updated={updated}): {_preview(outcome.error)}"
+                    f"task #{task_id} {final_status} in {outcome.elapsed_sec:.2f}s"
+                    f"{conv_part}{tokens_part}: {_preview(outcome.error)}"
                 )
 
             if config.once:

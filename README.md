@@ -252,7 +252,12 @@ All worker options can be passed as CLI flags or environment variables (in shell
 | `--model` | `AGY_MODEL` | CLI default | Default model ID passed to `agy --model` (overridable per task). |
 | `--mode` | `AGY_MODE` | `auto` | Agent execution mode (`auto`, `accept-edits`, `plan`); pass `""` to omit `--mode`. |
 | `--effort` | `AGY_EFFORT` | CLI default | Default reasoning effort (`none`, `low`, `medium`, `high`, `xhigh`, `max`; overridable per task). |
-| `--sandbox` | `AGY_SANDBOX` | off (`1` enables) | Run `agy` with `--sandbox`. |
+| `--sandbox` / `--no-sandbox` | `AGY_SANDBOX` | auto (on if `WORKSPACE_ROOT` is set) | Run `agy` with `--sandbox`. |
+| `--workspace-root` | `WORKSPACE_ROOT` | unrestricted | Lock every task `workdir` inside this directory (blocks traversal, symlink escapes, and unsafe roots) and auto-enable `--sandbox`. |
+| `--strict-sandbox` / `--no-strict-sandbox` | `WORKSPACE_STRICT_SANDBOX` | on (`1`) | Fail closed if running as Admin/root, without `--sandbox`, with `--skip-permissions`, or if `WORKSPACE_ROOT` overlaps `mcp-gateway`/`.env`/`queue.db`. |
+| `--require-os-user` | `WORKER_REQUIRED_USER` | any | Refuse to start `worker.py` unless running as this OS account (e.g. `agy-worker`). |
+| `--check-security` | — | off | Print runtime sandbox checks (never prints secrets) and exit `0`/`1`. |
+| `--guardrails` / `--no-guardrails` | `GUARDRAILS_PROMPT_CHECK` | on (`1`) | Enable first-layer regex safety check for destructive/tampering prompts. |
 | `--skip-permissions` | `AGY_SKIP_PERMISSIONS` | off (`1` enables) | Pass `--dangerously-skip-permissions` to `agy`. |
 | `--use-shared-server` | `AGY_USE_SHARED_SERVER` | off (`1` enables) | Attach to the shared `agy` server instead of passing `--no-server`. |
 | `--recover-running` | `WORKER_RECOVER_RUNNING` | off (`1` enables) | Reset any tasks stuck in `running` back to `pending` on startup. |
@@ -264,6 +269,33 @@ All worker options can be passed as CLI flags or environment variables (in shell
 | — | `QUEUE_DB_PATH` | `./queue.db` | Override the SQLite database file path (shared by all components). |
 
 See `.env.example` for all `DISCORD_*` variables.
+
+## Security, Sandbox & Guardrails (Defense in Depth)
+
+Do **not** rely on regex prompt filtering alone — an LLM can bypass text blocklists using obfuscated scripts, indirect prompt injection, or environment variables. `mcp-gateway` enforces **four layered defenses** so the boundary cannot be silently bypassed:
+
+1. **Layer 1 — Prompt guardrails (fast tripwire):** `guardrails.py` blocks obviously destructive or credential-reading patterns (`rm -rf /`, `Remove-Item -Recurse -Force`, `shutil.rmtree`, `System32`, `format C:`, `reg delete`, `icacls`, `Invoke-WebRequest`/`iex`, `curl | bash`, `powershell -EncodedCommand`, `cat .env` / `id_rsa`, `..\..\`) at enqueue time (MCP + Discord) and before `worker.py` spawns `agy`.
+2. **Layer 2 — Strict `WORKSPACE_ROOT` containment + `agy --sandbox`:**
+   - Rejects unsafe roots: drive/filesystem roots, the user home directory, the `mcp-gateway` repo folder (or its parent/children), and any folder containing `queue.db`.
+   - Every task `workdir` is validated via `Path.resolve().is_relative_to(WORKSPACE_ROOT.resolve())` (blocks `..` traversal and symlink escapes).
+   - With `WORKSPACE_STRICT_SANDBOX=1` (default), `worker.py` **refuses to start** if running as Administrator/root, if `--no-sandbox` is passed, or if `--skip-permissions` is enabled.
+3. **Layer 3 — Subprocess secret isolation & output redaction:**
+   - Both `worker.py` and `router.py` strip `DISCORD_*`, `QUEUE_DB_PATH`, `WORKER_*`, `ROUTER_*`, `GUARDRAILS_*`, and `WORKSPACE_STRICT_*` from the environment passed to `agy` child processes.
+   - Outputs and errors returned by `agy` are scrubbed with `guardrails.redact_secrets()` (masks `DISCORD_BOT_TOKEN`, GitHub/Google/`sk-` API tokens, and private key blocks).
+4. **Layer 4 — Real OS-level isolation (unbypassable kernel boundary):**
+   - On Windows, run the helper script from an Administrator PowerShell prompt to create a dedicated **non-admin** local user (`agy-worker`) granted Modify access **only** on `WORKSPACE_ROOT` and explicitly denied read access on `.env`:
+
+```powershell
+.\scripts\setup_sandbox_user.ps1 -WorkspaceRoot "D:\agent-workspace"
+```
+
+   - Add `WORKER_REQUIRED_USER=agy-worker` to `.env` so `worker.py` refuses to run under your main account, and verify with:
+
+```powershell
+.\.venv\Scripts\python.exe worker.py --check-security
+```
+
+   - For the strongest possible isolation on any OS, run `worker.py` + `agy` inside a container or VM with only `WORKSPACE_ROOT` mounted.
 
 ## Troubleshooting
 
@@ -301,6 +333,7 @@ All tests use Python's stdlib `unittest` with temporary SQLite databases and moc
 
 - `mcp_gateway.py` — MCP server exposing the task queue tools.
 - `queue_db.py` — SQLite WAL persistence layer, auto-migration, and transactional helpers.
+- `guardrails.py` — Defense-in-depth `WORKSPACE_ROOT` containment (traversal/symlink safe) and first-layer prompt guardrails.
 - `router.py` — Smart Model Router (zero-token heuristic tiers, short aliases, optional LLM tie-breaker, CLI dry-run).
 - `worker.py` — Background worker that polls `queue.db`, routes tasks, and executes them via `agy`.
 - `discord_bot.py` — Optional Discord bot frontend for submitting and tracking tasks remotely.

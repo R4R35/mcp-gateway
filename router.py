@@ -7,6 +7,8 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+import guardrails
+
 DEFAULT_TIER_MODELS: dict[str, str] = {
     "simple": "gemini-4-hydrogen-low",
     "medium": "gemini-4-carbon-medium",
@@ -46,9 +48,19 @@ ORCHESTRATOR_PATTERNS: tuple[re.Pattern[str], ...] = (
         re.I,
     ),
     re.compile(
-        r"\b(implement(?:eaza)? .* and .* test|plan .* implement|add (?:unit |integration )?tests?)\b",
+        r"\badd (?:unit |integration )?tests?\b",
         re.I,
     ),
+)
+
+_ORCH_IMPL_RE = re.compile(r"\bimplement(?:eaz[aă])?\b", re.I)
+_ORCH_TEST_RE = re.compile(r"\b(?:tests?|teste)\b", re.I)
+_ORCH_PLAN_RE = re.compile(r"\bplan(?:ific[aă])?\b", re.I)
+_ORCH_ACTION_RE = re.compile(
+    r"\b(refactor(?:eaz[aă]|ing)?|redesign|rearchitect|re-architect|clean ?up|cur[aă][tț]enie|"
+    r"migrat(?:e|eaz[aă])|upgrade|scaffold|implement(?:eaz[aă])?|build|do|add|update|fix|"
+    r"construie[sș]te|f[aă][- ]?mi|adaug[aă]|repar[aă])\b",
+    re.I,
 )
 
 HARD_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -115,7 +127,7 @@ SIMPLE_PATTERNS: tuple[re.Pattern[str], ...] = (
         re.I,
     ),
     re.compile(
-        r"\b(what is (?:a|an|the)\b|what does .* mean|define\b|translate\b|summarize in\b|format this\b|convert .* to\b)\b",
+        r"\b(what (?:is|are)\b|what does [^?\n]{1,80} mean|define\b|translate\b|summarize in\b|format this\b|convert [^.\n]{1,80} to\b)",
         re.I,
     ),
     re.compile(
@@ -207,6 +219,17 @@ def resolve_model_alias(model: str | None) -> tuple[str | None, str | None]:
     return cleaned, "explicit"
 
 
+def _has_ordered_pair(
+    text: str,
+    first: re.Pattern[str],
+    second: re.Pattern[str],
+) -> bool:
+    match_first = first.search(text)
+    if match_first is None:
+        return False
+    return second.search(text, match_first.end()) is not None
+
+
 def _count_hits(patterns: tuple[re.Pattern[str], ...], text: str) -> int:
     return sum(1 for pat in patterns if pat.search(text))
 
@@ -220,6 +243,10 @@ def classify_heuristic(prompt: str, workdir: str | None = None) -> tuple[str, st
     lower = text.lower()
 
     orch_hits = _count_hits(ORCHESTRATOR_PATTERNS, text)
+    if _has_ordered_pair(text, _ORCH_IMPL_RE, _ORCH_TEST_RE):
+        orch_hits += 1
+    if _has_ordered_pair(text, _ORCH_PLAN_RE, _ORCH_IMPL_RE):
+        orch_hits += 1
     hard_hits = _count_hits(HARD_PATTERNS, text)
     med_hits = _count_hits(MEDIUM_PATTERNS, text)
     simple_hits = _count_hits(SIMPLE_PATTERNS, text)
@@ -228,21 +255,15 @@ def classify_heuristic(prompt: str, workdir: str | None = None) -> tuple[str, st
     if (
         simple_hits >= 1
         and char_len < 220
-        and orch_hits == 0
         and med_hits == 0
         and not has_code_fence
+        and (orch_hits == 0 or (char_len < 160 and not _ORCH_ACTION_RE.search(text)))
         and (hard_hits == 0 or (char_len < 160 and not _HARD_ACTION_RE.search(text)))
     ):
         return "simple", "high", "short Q&A"
 
     # Multi-file / architecture / end-to-end tasks -> orchestrator.
-    if orch_hits >= 1 and (
-        orch_hits >= 2
-        or has_workdir
-        or char_len >= 160
-        or med_hits >= 1
-        or hard_hits >= 1
-    ):
+    if orch_hits >= 1:
         conf = "high" if (orch_hits >= 2 or has_workdir) else "medium"
         parts = ["architecture/multi-file"]
         if has_workdir:
@@ -290,7 +311,7 @@ def _extract_json_object(text: str) -> dict | None:
     try:
         obj = json.loads(stripped)
         return obj if isinstance(obj, dict) else None
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, RecursionError):
         pass
 
     start = stripped.find("{")
@@ -299,7 +320,7 @@ def _extract_json_object(text: str) -> dict | None:
         try:
             obj = json.loads(stripped[start : end + 1])
             return obj if isinstance(obj, dict) else None
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, RecursionError):
             return None
     return None
 
@@ -336,6 +357,7 @@ def classify_with_llm(
     try:
         proc = subprocess.run(
             cmd,
+            env=guardrails.build_sanitized_subprocess_env(),
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
