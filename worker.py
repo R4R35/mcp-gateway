@@ -12,6 +12,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import TextIO
 
+try:
+    from dotenv import load_dotenv
+except ImportError:
+    def load_dotenv(*_args: object, **_kwargs: object) -> bool:
+        return False
+
 import queue_db
 
 MAX_ARG_PROMPT_LEN = 20_000
@@ -41,6 +47,7 @@ class TaskRunResult:
     result: str = ""
     error: str = ""
     conversation_id: str | None = None
+    tokens_used: int | None = None
     elapsed_sec: float = 0.0
 
 
@@ -119,6 +126,10 @@ def build_agy_command(
     agy_bin: str,
     prompt: str,
     config: WorkerConfig,
+    *,
+    task_model: str | None = None,
+    task_effort: str | None = None,
+    conversation_id: str | None = None,
 ) -> tuple[list[str], str | None]:
     cmd = [agy_bin]
 
@@ -129,10 +140,18 @@ def build_agy_command(
 
     if config.mode:
         cmd.extend(["--mode", config.mode])
-    if config.model:
-        cmd.extend(["--model", config.model])
-    if config.effort:
-        cmd.extend(["--effort", config.effort])
+
+    effective_model = task_model or config.model
+    if effective_model:
+        cmd.extend(["--model", effective_model])
+
+    effective_effort = task_effort or config.effort
+    if effective_effort:
+        cmd.extend(["--effort", effective_effort])
+
+    if conversation_id:
+        cmd.extend(["--conversation", conversation_id])
+
     if config.sandbox:
         cmd.append("--sandbox")
     if config.skip_permissions:
@@ -246,7 +265,17 @@ def run_task_with_agy(
         cwd = workdir_raw
 
     prompt = str(task["prompt"])
-    cmd, stdin_text = build_agy_command(resolved_bin, prompt, config)
+    task_model = (task.get("model") or "").strip() or None
+    task_effort = (task.get("effort") or "").strip() or None
+    task_conv = (task.get("conversation_id") or "").strip() or None
+    cmd, stdin_text = build_agy_command(
+        resolved_bin,
+        prompt,
+        config,
+        task_model=task_model,
+        task_effort=task_effort,
+        conversation_id=task_conv,
+    )
 
     try:
         proc = subprocess.Popen(
@@ -344,13 +373,17 @@ def run_task_with_agy(
     if parsed is not None:
         status = str(parsed.get("status", "")).upper()
         conv_id = parsed.get("conversation_id")
-        conv_id_str = str(conv_id) if conv_id else None
+        conv_id_str = (str(conv_id) if conv_id else None) or task_conv
+        usage = parsed.get("usage")
+        total_tokens = usage.get("total_tokens") if isinstance(usage, dict) else None
+        tokens_used = total_tokens if isinstance(total_tokens, int) and not isinstance(total_tokens, bool) else None
         if status in SUCCESS_STATUSES:
             response = parsed.get("response")
             return TaskRunResult(
                 ok=True,
                 result="" if response is None else str(response).strip(),
                 conversation_id=conv_id_str,
+                tokens_used=tokens_used,
                 elapsed_sec=elapsed,
             )
 
@@ -364,6 +397,7 @@ def run_task_with_agy(
             ok=False,
             error=str(err_msg).strip(),
             conversation_id=conv_id_str,
+            tokens_used=tokens_used,
             elapsed_sec=elapsed,
         )
 
@@ -386,19 +420,19 @@ def parse_args(argv: list[str] | None = None) -> WorkerConfig:
     parser.add_argument(
         "--poll-interval",
         type=float,
-        default=float(os.environ.get("WORKER_POLL_INTERVAL", "2.0")),
+        default=float((os.environ.get("WORKER_POLL_INTERVAL") or "2.0").strip()),
         help="Seconds between queue polls when idle (env: WORKER_POLL_INTERVAL).",
     )
     parser.add_argument(
         "--timeout",
         type=int,
-        default=int(os.environ.get("WORKER_TASK_TIMEOUT", "300")),
+        default=int((os.environ.get("WORKER_TASK_TIMEOUT") or "300").strip()),
         help="Per-task timeout in seconds; 0 disables timeout (env: WORKER_TASK_TIMEOUT).",
     )
     parser.add_argument(
         "--exit-grace",
         type=float,
-        default=float(os.environ.get("WORKER_EXIT_GRACE", "3.0")),
+        default=float((os.environ.get("WORKER_EXIT_GRACE") or "3.0").strip()),
         help="Seconds to wait for agy teardown after final JSON output (env: WORKER_EXIT_GRACE).",
     )
     parser.add_argument(
@@ -465,6 +499,8 @@ def parse_args(argv: list[str] | None = None) -> WorkerConfig:
 
 def main(argv: list[str] | None = None) -> int:
     _configure_stdio_utf8()
+    load_dotenv()
+    queue_db.reload_db_path()
     config = parse_args(argv)
 
     agy_bin = find_agy_binary(config.agy_bin)
@@ -530,18 +566,21 @@ def main(argv: list[str] | None = None) -> int:
                 status=status,
                 result=outcome.result if outcome.ok else None,
                 error=None if outcome.ok else outcome.error,
+                conversation_id=outcome.conversation_id,
+                tokens_used=outcome.tokens_used,
             )
 
             conv_part = f" conv={outcome.conversation_id}" if outcome.conversation_id else ""
+            tokens_part = f" tokens={outcome.tokens_used}" if outcome.tokens_used is not None else ""
             if outcome.ok:
                 log(
                     f"task #{task_id} {status} in {outcome.elapsed_sec:.2f}s"
-                    f"{conv_part} (db_updated={updated}): {_preview(outcome.result)}"
+                    f"{conv_part}{tokens_part} (db_updated={updated}): {_preview(outcome.result)}"
                 )
             else:
                 log(
                     f"task #{task_id} {status} in {outcome.elapsed_sec:.2f}s"
-                    f"{conv_part} (db_updated={updated}): {_preview(outcome.error)}"
+                    f"{conv_part}{tokens_part} (db_updated={updated}): {_preview(outcome.error)}"
                 )
 
             if config.once:
