@@ -87,6 +87,7 @@ Add `mcp-gateway` to your MCP client configuration (e.g. `mcp_config.json`):
    - `Send Messages`
    - `Read Message History`
    - `Attach Files`
+   - `Add Reactions`
 4. Open the generated URL in your browser and add the bot to your Discord server.
 
 ### Step 3: Copy Your Discord IDs
@@ -150,7 +151,7 @@ Open two terminals in the project directory:
 .venv/bin/python discord_bot.py
 ```
 
-Slash commands are registered and synced **automatically** when the bot starts (`Synced 5 slash command(s) to guild ...`). You do not need to add commands manually in the Discord Developer Portal. If they do not show up right away, press `Ctrl+R` in Discord.
+Slash commands are registered and synced **automatically** when the bot starts (`Synced 6 slash command(s) to guild ...`). You do not need to add commands manually in the Discord Developer Portal. If they do not show up right away, press `Ctrl+R` in Discord.
 
 ### Step 6: Run Your First Task & Reply Follow-ups
 
@@ -160,6 +161,7 @@ Slash commands are registered and synced **automatically** when the bot starts (
    ```
 2. Watch the status message update from `pending` → `running` → `done` with the answer, model, token usage, and ``conv: `<id>` ``.
 3. **Follow-ups:** Reply directly to any bot task result message containing ``conv: `<id>` `` to continue the exact same `agy` conversation.
+4. **Reaction controls (one-click Stop & Retry):** The bot auto-reacts with `🛑` on queued/running task messages — click `🛑` (or react `⛔`) to cancel a `pending` task or terminate a `running` `agy` process. When a task ends in `failed` or `cancelled`, the bot adds `🔄` so you can re-queue it with one click. (Only users in `DISCORD_ALLOWED_USER_IDS` can trigger reaction controls.)
 
 ### Discord Slash Commands
 
@@ -168,8 +170,44 @@ Slash commands are registered and synced **automatically** when the bot starts (
 | `/ask` | `prompt`, `[model]`, `[effort]`, `[workdir]`, `[conversation_id]` | Enqueues a task and streams status updates (`pending` → `running` → result or `.md` attachment). |
 | `/status` | `task_id` | Shows metadata and result/error for a specific task. |
 | `/tasks` | `[status]`, `[limit=10]` | Lists recent tasks (`1`–`20`), optionally filtered by status. |
-| `/cancel` | `task_id` | Cancels a task that is still in `pending` status. |
-| `/models` | — | Displays curated Antigravity model IDs. |
+| `/cancel` | `task_id` | Cancels a `pending` task or stops a `running` task (`cancelling` → `cancelled`). |
+| `/models` | — | Displays curated Antigravity model IDs and short aliases. |
+| `/route` | `prompt`, `[workdir]` | Previews which tier/model the Smart Router would choose (0 tokens). |
+
+## Smart Model Router
+
+By default (`WORKER_SMART_ROUTER=1`), `worker.py` automatically picks the cheapest capable model for any task that does not specify an explicit model — **without spending extra tokens on an LLM classifier**.
+
+Every `agy` call carries system prompt overhead (~13.7k tokens), so the router uses a two-stage design:
+
+1. **Stage 1 — Heuristic Router (default, 0 extra tokens, <1 ms)**: Scores bilingual (EN + RO) keywords and structural signals (code blocks, `workdir`, length) across four tiers:
+   - `simple` → `gemini-4-hydrogen-low` (short Q&A, definitions, translations)
+   - `medium` → `gemini-4-carbon-medium` (single-file scripts, tests, reviews, bug fixes)
+   - `hard` → `gemini-4-neon-high` (deep debugging, concurrency, security audits, algorithms)
+   - `orchestrator` → `gemini-pro-orchestrator-neon` (multi-file refactors, architecture, end-to-end builds)
+2. **Stage 2 — Optional LLM Tie-breaker (OFF by default)**: Enable with `--router-llm-fallback` or `ROUTER_LLM_FALLBACK=1` to invoke a cheap classifier model only when Stage 1 reports `confidence="low"`.
+
+### Short Aliases & Override Precedence
+
+You can pass `"auto"`, a short alias, or any full `agy` model ID via `/ask model:...` or MCP `enqueue_task(model=...)`:
+
+- `auto` — force Smart Router even if `worker.py --model ...` is pinned
+- `hydrogen` → `gemini-4-hydrogen-low`
+- `helium` → `gemini-helium-medium`
+- `carbon` → `gemini-4-carbon-medium`
+- `neon` → `gemini-4-neon-high`
+- `orchestrator` / `orchestrator-neon` → `gemini-pro-orchestrator-neon`
+- `orchestrator-carbon` → `gemini-pro-orchestrator`
+- `sonnet` → `claude-sonnet-5-5-medium`
+- `opus` → `claude-opus-5-5-high`
+
+Precedence order: **explicit task `model`** → **task `model="auto"`** → **worker `--model` (if pinned)** → **Smart Router (when enabled)** → **CLI default**.
+
+Preview routing decisions locally at zero token cost:
+
+```powershell
+.\.venv\Scripts\python.exe router.py "Refactor auth across all modules and add unit tests" --workdir .
+```
 
 ## Running the Worker
 
@@ -218,7 +256,11 @@ All worker options can be passed as CLI flags or environment variables (in shell
 | `--skip-permissions` | `AGY_SKIP_PERMISSIONS` | off (`1` enables) | Pass `--dangerously-skip-permissions` to `agy`. |
 | `--use-shared-server` | `AGY_USE_SHARED_SERVER` | off (`1` enables) | Attach to the shared `agy` server instead of passing `--no-server`. |
 | `--recover-running` | `WORKER_RECOVER_RUNNING` | off (`1` enables) | Reset any tasks stuck in `running` back to `pending` on startup. |
+| `--smart-router` / `--no-smart-router` | `WORKER_SMART_ROUTER` | on (`1`) | Auto-select the cheapest capable model when no explicit model is specified. |
+| `--router-llm-fallback` | `ROUTER_LLM_FALLBACK` | off (`1` enables) | Allow an optional Stage-2 LLM tie-breaker when heuristic confidence is low. |
 | `--once` | — | off | Process at most one pending task and exit. |
+| — | `ROUTER_MODEL_SIMPLE` / `_MEDIUM` / `_HARD` / `_ORCHESTRATOR` | tier defaults | Override the model ID assigned to each router tier. |
+| — | `ROUTER_CLASSIFIER_MODEL` / `ROUTER_CLASSIFIER_TIMEOUT` | `gemini-4-hydrogen-low` / `20` | Model and timeout (seconds) for the optional Stage-2 classifier. |
 | — | `QUEUE_DB_PATH` | `./queue.db` | Override the SQLite database file path (shared by all components). |
 
 See `.env.example` for all `DISCORD_*` variables.
@@ -241,17 +283,34 @@ See `.env.example` for all `DISCORD_*` variables.
 | `claim_next_task` | — | Atomically claims the oldest `pending` task and marks it `running` (or returns `{"status": "empty"}`). |
 | `finish_task` | `task_id: int`, `status: str`, `result: str = ""`, `error: str = ""` | Marks a task as `done` or `failed` and stores its `result` or `error`. |
 
+## Running Tests
+
+All tests use Python's stdlib `unittest` with temporary SQLite databases and mocks (100% offline — they never touch `queue.db` or require network access).
+
+```powershell
+# Windows (PowerShell)
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
+```
+
+```bash
+# macOS / Linux
+.venv/bin/python -m unittest discover -s tests -v
+```
+
 ## Project Structure
 
 - `mcp_gateway.py` — MCP server exposing the task queue tools.
 - `queue_db.py` — SQLite WAL persistence layer, auto-migration, and transactional helpers.
-- `worker.py` — Background worker that polls `queue.db` and executes tasks via `agy`.
+- `router.py` — Smart Model Router (zero-token heuristic tiers, short aliases, optional LLM tie-breaker, CLI dry-run).
+- `worker.py` — Background worker that polls `queue.db`, routes tasks, and executes them via `agy`.
 - `discord_bot.py` — Optional Discord bot frontend for submitting and tracking tasks remotely.
+- `tests/` — Offline `unittest` test suite covering all modules.
+- `AGENTS.md` — TDD workflow, sandbox, security, and contribution rules for AI agents.
 - `.env.example` — Template for environment configuration.
 - `requirements.txt` — Python dependencies (`mcp[cli]>=1.0.0`, `discord.py>=2.4.0`, `python-dotenv>=1.0.0`).
 
 ## Roadmap
 
-- Automatic smart model/orchestrator router (`model="auto"`) based on task difficulty to optimize token usage.
+- ~~Automatic smart model/orchestrator router (`model="auto"`) based on task difficulty to optimize token usage.~~ *(Done in v0.3!)*
 - Optional multi-worker / bounded concurrency support.
 - Add an open-source license file (e.g. MIT).

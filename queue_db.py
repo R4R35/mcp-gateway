@@ -35,6 +35,8 @@ OPTIONAL_COLUMNS: tuple[tuple[str, str], ...] = (
     ("conversation_id", "TEXT"),
     ("tokens_used", "INTEGER"),
     ("source", "TEXT"),
+    ("routed_model", "TEXT"),
+    ("route_reason", "TEXT"),
 )
 
 
@@ -54,7 +56,9 @@ def init_db() -> None:
                 effort TEXT,
                 conversation_id TEXT,
                 tokens_used INTEGER,
-                source TEXT
+                source TEXT,
+                routed_model TEXT,
+                route_reason TEXT
             )
         """)
         existing_cols = {
@@ -111,6 +115,20 @@ def claim_next_task() -> dict | None:
         return task
 
 
+def update_task_routing(
+    task_id: int,
+    routed_model: str | None,
+    route_reason: str | None,
+) -> bool:
+    with _transaction() as conn:
+        cur = conn.execute(
+            "UPDATE tasks SET routed_model = ?, route_reason = ?, updated_at = ? "
+            "WHERE id = ?",
+            (routed_model, route_reason, _now(), task_id),
+        )
+        return cur.rowcount > 0
+
+
 def finish_task(
     task_id: int,
     status: str,
@@ -119,14 +137,28 @@ def finish_task(
     *,
     conversation_id: str | None = None,
     tokens_used: int | None = None,
+    routed_model: str | None = None,
+    route_reason: str | None = None,
 ) -> None:
     with _transaction() as conn:
         conn.execute(
             "UPDATE tasks SET status = ?, result = ?, error = ?, updated_at = ?, "
             "conversation_id = COALESCE(?, conversation_id), "
-            "tokens_used = COALESCE(?, tokens_used) "
+            "tokens_used = COALESCE(?, tokens_used), "
+            "routed_model = COALESCE(?, routed_model), "
+            "route_reason = COALESCE(?, route_reason) "
             "WHERE id = ?",
-            (status, result, error, _now(), conversation_id, tokens_used, task_id),
+            (
+                status,
+                result,
+                error,
+                _now(),
+                conversation_id,
+                tokens_used,
+                routed_model,
+                route_reason,
+                task_id,
+            ),
         )
 
 
@@ -138,14 +170,28 @@ def finish_task_if_running(
     *,
     conversation_id: str | None = None,
     tokens_used: int | None = None,
+    routed_model: str | None = None,
+    route_reason: str | None = None,
 ) -> bool:
     with _transaction() as conn:
         cur = conn.execute(
             "UPDATE tasks SET status = ?, result = ?, error = ?, updated_at = ?, "
             "conversation_id = COALESCE(?, conversation_id), "
-            "tokens_used = COALESCE(?, tokens_used) "
+            "tokens_used = COALESCE(?, tokens_used), "
+            "routed_model = COALESCE(?, routed_model), "
+            "route_reason = COALESCE(?, route_reason) "
             "WHERE id = ? AND status = 'running'",
-            (status, result, error, _now(), conversation_id, tokens_used, task_id),
+            (
+                status,
+                result,
+                error,
+                _now(),
+                conversation_id,
+                tokens_used,
+                routed_model,
+                route_reason,
+                task_id,
+            ),
         )
         return cur.rowcount > 0
 
@@ -161,10 +207,17 @@ def requeue_task(task_id: int) -> bool:
 
 
 def requeue_running_tasks() -> int:
+    now = _now()
     with _transaction() as conn:
+        conn.execute(
+            "UPDATE tasks SET status = 'cancelled', "
+            "error = COALESCE(error, 'Cancelled before worker restart.'), updated_at = ? "
+            "WHERE status = 'cancelling'",
+            (now,),
+        )
         cur = conn.execute(
             "UPDATE tasks SET status = 'pending', updated_at = ? WHERE status = 'running'",
-            (_now(),),
+            (now,),
         )
         return cur.rowcount
 
@@ -189,11 +242,35 @@ def list_tasks(limit: int = 20, status: str | None = None) -> list[dict]:
         return [dict(r) for r in rows]
 
 
+def is_cancel_requested(task_id: int) -> bool:
+    with _transaction() as conn:
+        row = conn.execute("SELECT status FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        return bool(row and row["status"] in ("cancelling", "cancelled"))
+
+
+def mark_task_cancelled(task_id: int, error: str | None = None) -> bool:
+    with _transaction() as conn:
+        cur = conn.execute(
+            "UPDATE tasks SET status = 'cancelled', error = COALESCE(?, error), updated_at = ? "
+            "WHERE id = ? AND status IN ('running', 'cancelling')",
+            (error, _now(), task_id),
+        )
+        return cur.rowcount > 0
+
+
 def cancel_task(task_id: int) -> bool:
+    now = _now()
     with _transaction() as conn:
         cur = conn.execute(
             "UPDATE tasks SET status = 'cancelled', updated_at = ? "
             "WHERE id = ? AND status = 'pending'",
-            (_now(), task_id),
+            (now, task_id),
+        )
+        if cur.rowcount > 0:
+            return True
+        cur = conn.execute(
+            "UPDATE tasks SET status = 'cancelling', updated_at = ? "
+            "WHERE id = ? AND status = 'running'",
+            (now, task_id),
         )
         return cur.rowcount > 0
