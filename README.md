@@ -167,7 +167,8 @@ Slash commands are registered and synced **automatically** when the bot starts (
 
 | Command | Parameters | Description |
 | :--- | :--- | :--- |
-| `/ask` | `prompt`, `[model]`, `[effort]`, `[workdir]`, `[conversation_id]` | Enqueues a task and streams status updates (`pending` → `running` → result or `.md` attachment). |
+| `/ask` | `prompt`, `[model]`, `[effort]`, `[workdir]`, `[conversation_id]`, `[verbose=False]`, `[attachment]` | Enqueues a task and streams status updates (`pending` → `running` → result or `.md` attachment). Attachments are saved safely to `<workdir>/inbox/` and referenced by relative path. |
+| `/project create` | `slug` | Creates `<WORKSPACE_ROOT>/<slug>/inbox/` and an empty `README.md` (traversal/symlink/reserved-name safe). |
 | `/status` | `task_id` | Shows metadata and result/error for a specific task. |
 | `/tasks` | `[status]`, `[limit=10]` | Lists recent tasks (`1`–`20`), optionally filtered by status. |
 | `/cancel` | `task_id` | Cancels a `pending` task or stops a `running` task (`cancelling` → `cancelled`). |
@@ -257,6 +258,7 @@ All worker options can be passed as CLI flags or environment variables (in shell
 | `--strict-sandbox` / `--no-strict-sandbox` | `WORKSPACE_STRICT_SANDBOX` | on (`1`) | Fail closed if running as Admin/root, without `--sandbox`, with `--skip-permissions`, or if `WORKSPACE_ROOT` overlaps `mcp-gateway`/`.env`/`queue.db`. |
 | `--require-os-user` | `WORKER_REQUIRED_USER` | any | Refuse to start `worker.py` unless running as this OS account (e.g. `agy-worker`). |
 | `--check-security` | — | off | Print runtime sandbox checks (never prints secrets) and exit `0`/`1`. |
+| `--output-mode` | `OUTPUT_MODE` | `terse` | Default response verbosity (`terse` instructs `agy` to reply in max 5–6 lines and write details into `README.md` in `workdir`; `verbose` sends the raw prompt). |
 | `--guardrails` / `--no-guardrails` | `GUARDRAILS_PROMPT_CHECK` | on (`1`) | Enable first-layer regex safety check for destructive/tampering prompts. |
 | `--skip-permissions` | `AGY_SKIP_PERMISSIONS` | off (`1` enables) | Pass `--dangerously-skip-permissions` to `agy`. |
 | `--use-shared-server` | `AGY_USE_SHARED_SERVER` | off (`1` enables) | Attach to the shared `agy` server instead of passing `--no-server`. |
@@ -308,7 +310,7 @@ Do **not** rely on regex prompt filtering alone — an LLM can bypass text block
 
 | Tool | Parameters | Description |
 | :--- | :--- | :--- |
-| `enqueue_task` | `prompt: str`, `workdir: str = ""`, `model: str = ""`, `effort: str = ""`, `conversation_id: str = ""` | Adds a task to the queue with status `pending` (`source="mcp"`) and returns `{"task_id", "status"}`. |
+| `enqueue_task` | `prompt: str`, `workdir: str = ""`, `model: str = ""`, `effort: str = ""`, `conversation_id: str = ""`, `output_mode: str = ""` | Adds a task to the queue with status `pending` (`source="mcp"`, optional `output_mode` `'terse'`/`'verbose'`) and returns `{"task_id", "status"}`. |
 | `get_task_status` | `task_id: int` | Returns the full task record (`id`, `prompt`, `workdir`, `status`, `result`, `error`, `model`, `effort`, `conversation_id`, `tokens_used`, `source`, timestamps) or an error if not found. |
 | `list_tasks` | `limit: int = 20`, `status: str = ""` | Lists the most recent tasks, optionally filtered by status. |
 | `cancel_task` | `task_id: int` | Cancels a task that is still in `pending` status. |

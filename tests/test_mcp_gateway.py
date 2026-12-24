@@ -141,6 +141,15 @@ class TestMCPGateway(unittest.TestCase):
                     os.environ["QUEUE_DB_PATH"] = prev
                 queue_db.reload_db_path()
 
+    def test_enqueue_task_output_mode_validation(self) -> None:
+        ok = mcp_gateway.enqueue_task("hi", output_mode="verbose")
+        self.assertEqual(ok["status"], "pending")
+        self.assertEqual(mcp_gateway.get_task_status(ok["task_id"])["output_mode"], "verbose")
+
+        bad = mcp_gateway.enqueue_task("hi", output_mode="invalid_mode")
+        self.assertIn("error", bad)
+        self.assertEqual(len(mcp_gateway.list_tasks(limit=10)), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -294,6 +294,132 @@ def is_elevated_process() -> bool:
     return False
 
 
+_WINDOWS_RESERVED_NAMES = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
+_PROJECT_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+_UNSAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_VALID_SUFFIX_RE = re.compile(r"^\.[A-Za-z0-9]{1,15}$")
+
+
+def sanitize_filename(
+    name: str,
+    *,
+    default: str = "attachment",
+    max_len: int = 120,
+) -> str:
+    """Return a safe single-component filename without traversal or reserved names."""
+    normalized = _CONTROL_CHARS_RE.sub("", (name or "").replace("\\", "/")).strip()
+    basename = normalized.rsplit("/", 1)[-1].lstrip(".")
+    if not basename:
+        return default
+
+    raw_stem = Path(basename).stem
+    raw_suffix = Path(basename).suffix
+    suffix = raw_suffix if _VALID_SUFFIX_RE.fullmatch(raw_suffix) else ""
+
+    stem = _UNSAFE_FILENAME_RE.sub("_", raw_stem).strip("._-")
+    stem = re.sub(r"_+", "_", stem)
+    if not stem:
+        return default
+
+    if stem.upper() in _WINDOWS_RESERVED_NAMES:
+        stem = f"_{stem}"
+
+    max_stem_len = max(1, max_len - len(suffix))
+    if len(stem) > max_stem_len:
+        stem = stem[:max_stem_len].rstrip("._-") or default[:max_stem_len]
+
+    return f"{stem}{suffix}"
+
+
+def ensure_project_dir(
+    workspace_root: Path | str,
+    slug: str,
+    *,
+    gateway_dir: Path | None = None,
+    db_path: Path | None = None,
+) -> tuple[Path | None, str | None]:
+    """Create `<workspace_root>/<slug>/inbox/` and an empty `README.md` safely."""
+    if gateway_dir is not None or db_path is not None:
+        root, root_err = validate_workspace_root(
+            workspace_root,
+            gateway_dir=gateway_dir,
+            db_path=db_path,
+        )
+        if root_err or root is None:
+            return None, root_err or "Invalid WORKSPACE_ROOT."
+    else:
+        try:
+            root = Path(workspace_root).expanduser().resolve()
+        except OSError as exc:
+            return None, f"Invalid WORKSPACE_ROOT: {exc}"
+        if not root.is_dir():
+            return None, f"WORKSPACE_ROOT does not exist: {root}"
+
+    cleaned_slug = (slug or "").strip()
+    if (
+        not cleaned_slug
+        or not _PROJECT_SLUG_RE.fullmatch(cleaned_slug)
+        or cleaned_slug.upper() in _WINDOWS_RESERVED_NAMES
+    ):
+        return (
+            None,
+            "Invalid project slug. Use 1-64 characters matching [A-Za-z0-9][A-Za-z0-9_-]* "
+            "(no spaces, slashes, dots, or reserved Windows device names).",
+        )
+
+    project_dir = root / cleaned_slug
+    if project_dir.is_symlink():
+        return None, f"Project path cannot be a symlink: {cleaned_slug}"
+
+    try:
+        resolved_project = project_dir.resolve()
+    except OSError as exc:
+        return None, f"Invalid project path: {exc}"
+
+    if not resolved_project.is_relative_to(root) or resolved_project == root:
+        return None, f"Project path escapes WORKSPACE_ROOT: {cleaned_slug}"
+
+    try:
+        resolved_project.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        return None, f"Failed to create project directory: {exc}"
+
+    inbox_dir = resolved_project / "inbox"
+    if inbox_dir.is_symlink():
+        return None, f"Project inbox cannot be a symlink: {cleaned_slug}/inbox"
+    try:
+        resolved_inbox = inbox_dir.resolve()
+        if not resolved_inbox.is_relative_to(resolved_project):
+            return None, f"Project inbox escapes project directory: {cleaned_slug}/inbox"
+        resolved_inbox.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        return None, f"Failed to create project inbox: {exc}"
+
+    readme_path = resolved_project / "README.md"
+    if readme_path.is_symlink():
+        return None, f"Project README.md cannot be a symlink: {cleaned_slug}/README.md"
+    try:
+        resolved_readme = readme_path.resolve()
+        if not resolved_readme.is_relative_to(resolved_project):
+            return None, f"Project README.md escapes project directory: {cleaned_slug}/README.md"
+        if not resolved_readme.exists():
+            resolved_readme.write_text("", encoding="utf-8")
+    except OSError as exc:
+        return None, f"Failed to create project README.md: {exc}"
+
+    return resolved_project, None
+
+
 def check_required_os_user(required_user: str | None) -> tuple[bool, str]:
     current = getpass.getuser()
     expected = (required_user or "").strip()

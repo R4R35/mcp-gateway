@@ -453,6 +453,58 @@ class TestWorker(unittest.TestCase):
                 )
                 self.assertTrue(any("agy-worker" in v for v in v_user))
 
+    def test_parse_args_output_mode_default_and_env(self) -> None:
+        with patch.dict(os.environ, {"OUTPUT_MODE": ""}, clear=False):
+            self.assertEqual(worker.parse_args([]).output_mode, "terse")
+
+        with patch.dict(os.environ, {"OUTPUT_MODE": "verbose"}, clear=False):
+            self.assertEqual(worker.parse_args([]).output_mode, "verbose")
+
+        with patch.dict(os.environ, {"OUTPUT_MODE": "terse"}, clear=False):
+            self.assertEqual(worker.parse_args(["--output-mode", "verbose"]).output_mode, "verbose")
+
+    def test_run_task_output_mode_terse_vs_verbose(self) -> None:
+        ok_stdout = json.dumps({"status": "SUCCESS", "response": "ok"})
+
+        with patch(
+            "worker.subprocess.Popen",
+            return_value=_FakePopen(stdout_text=ok_stdout + "\n"),
+        ) as mock_terse:
+            worker.run_task_with_agy(
+                {"id": 11, "prompt": "Build a parser"},
+                worker.WorkerConfig(output_mode="terse"),
+                agy_bin="agy.exe",
+            )
+        terse_cmd = mock_terse.call_args.args[0]
+        terse_print = next(arg for arg in terse_cmd if arg.startswith("--print="))
+        self.assertIn("5-6", terse_print)
+        self.assertIn("README.md", terse_print)
+        self.assertIn("Build a parser", terse_print)
+
+        with patch(
+            "worker.subprocess.Popen",
+            return_value=_FakePopen(stdout_text=ok_stdout + "\n"),
+        ) as mock_task_verbose:
+            worker.run_task_with_agy(
+                {"id": 12, "prompt": "Build a parser", "output_mode": "verbose"},
+                worker.WorkerConfig(output_mode="terse"),
+                agy_bin="agy.exe",
+            )
+        task_v_cmd = mock_task_verbose.call_args.args[0]
+        self.assertIn("--print=Build a parser", task_v_cmd)
+
+        with patch(
+            "worker.subprocess.Popen",
+            return_value=_FakePopen(stdout_text=ok_stdout + "\n"),
+        ) as mock_cfg_verbose:
+            worker.run_task_with_agy(
+                {"id": 13, "prompt": "Build a parser", "output_mode": None},
+                worker.WorkerConfig(output_mode="verbose"),
+                agy_bin="agy.exe",
+            )
+        cfg_v_cmd = mock_cfg_verbose.call_args.args[0]
+        self.assertIn("--print=Build a parser", cfg_v_cmd)
+
 
 if __name__ == "__main__":
     unittest.main()
