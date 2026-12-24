@@ -97,6 +97,7 @@ class TestQueueDB(unittest.TestCase):
             "source",
             "routed_model",
             "route_reason",
+            "output_mode",
         ):
             self.assertIn(col, row)
             self.assertIsNone(row[col])
@@ -139,8 +140,10 @@ class TestQueueDB(unittest.TestCase):
         self.assertEqual(row["model"], "gemini-4-hydrogen-low")
         self.assertIn("routed_model", row)
         self.assertIn("route_reason", row)
+        self.assertIn("output_mode", row)
         self.assertIsNone(row["routed_model"])
         self.assertIsNone(row["route_reason"])
+        self.assertIsNone(row["output_mode"])
 
     def test_claim_fifo_requeue_and_finish_if_running_coalesce(self) -> None:
         queue_db.init_db()
@@ -297,6 +300,16 @@ class TestQueueDB(unittest.TestCase):
         self.assertEqual(queue_db.get_task(t_run)["status"], "pending")  # type: ignore[index]
         self.assertEqual(queue_db.get_task(t_cancel)["status"], "cancelled")  # type: ignore[index]
         self.assertIsNone(queue_db.reconcile_interrupted_task(99999))
+
+    def test_enqueue_persists_output_mode(self) -> None:
+        queue_db.init_db()
+        tid_v = queue_db.enqueue("detailed task", output_mode="verbose")
+        tid_default = queue_db.enqueue("default task")
+        row_v = queue_db.get_task(tid_v)
+        row_d = queue_db.get_task(tid_default)
+        assert row_v is not None and row_d is not None
+        self.assertEqual(row_v["output_mode"], "verbose")
+        self.assertIsNone(row_d["output_mode"])
 
 
 if __name__ == "__main__":

@@ -5,7 +5,7 @@ import os
 import re
 import sys
 import time
-from collections.abc import Coroutine
+from collections.abc import Coroutine, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -243,6 +243,11 @@ class BotConfig:
     workspace_root: Path | None = None
     guardrails_enabled: bool = True
     extra_deny_patterns: tuple[str, ...] = ()
+    max_attachment_mb: float = 10.0
+
+    @property
+    def max_attachment_bytes(self) -> int:
+        return int(self.max_attachment_mb * 1024 * 1024)
 
     @classmethod
     def from_env(cls, *, require_token: bool = True) -> "BotConfig":
@@ -274,6 +279,10 @@ class BotConfig:
             10,
             int((os.environ.get("DISCORD_TASK_WAIT_TIMEOUT") or "600").strip()),
         )
+        max_attachment_mb = max(
+            0.1,
+            float((os.environ.get("DISCORD_MAX_ATTACHMENT_MB") or "10").strip()),
+        )
         enable_reply_followups = _env_flag("DISCORD_ENABLE_REPLY_FOLLOWUPS", default=True)
         default_intent = bool(listen_channel_ids) or enable_reply_followups
         message_content_intent = _env_flag(
@@ -297,7 +306,110 @@ class BotConfig:
             workspace_root=guardrail_cfg.workspace_root,
             guardrails_enabled=guardrail_cfg.prompt_guard_enabled,
             extra_deny_patterns=guardrail_cfg.extra_deny_patterns,
+            max_attachment_mb=max_attachment_mb,
         )
+
+
+def _open_unique_inbox_file(inbox_dir: Path, filename: str, data: bytes) -> Path:
+    stem = Path(filename).stem or "attachment"
+    suffix = Path(filename).suffix
+    counter = 0
+    while True:
+        candidate_name = filename if counter == 0 else f"{stem}_{counter}{suffix}"
+        target = inbox_dir / candidate_name
+        resolved_inbox = inbox_dir.resolve()
+        if target.is_symlink() or not target.resolve().is_relative_to(resolved_inbox):
+            raise OSError(f"Attachment path escapes inbox: {candidate_name}")
+        try:
+            with target.open("xb") as fh:
+                fh.write(data)
+            return target
+        except FileExistsError:
+            counter += 1
+
+
+async def save_attachments_to_inbox(
+    attachments: Sequence[Any],
+    workdir: str | None,
+    *,
+    max_bytes: int,
+    workspace_root: Path | None = None,
+) -> tuple[list[str], str | None]:
+    if not attachments:
+        return [], None
+
+    if not (workdir or "").strip():
+        return [], "Working directory is required to store attachments."
+
+    resolved_wd, err = guardrails.resolve_task_workdir(
+        workdir,
+        workspace_root=workspace_root,
+    )
+    if err or not resolved_wd:
+        return [], err or "Working directory is required to store attachments."
+
+    wd_path = Path(resolved_wd)
+    inbox_dir = wd_path / "inbox"
+    if inbox_dir.is_symlink():
+        return [], "Inbox directory cannot be a symlink."
+    try:
+        resolved_inbox = inbox_dir.resolve()
+        if not resolved_inbox.is_relative_to(wd_path):
+            return [], "Inbox directory escapes working directory."
+        resolved_inbox.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        return [], f"Failed to prepare inbox directory: {exc}"
+
+    created_files: list[Path] = []
+    rel_paths: list[str] = []
+    max_mb = max_bytes / (1024 * 1024)
+
+    for att in attachments:
+        raw_name = str(getattr(att, "filename", "attachment"))
+        safe_name = guardrails.sanitize_filename(raw_name)
+        reported_size = int(getattr(att, "size", 0) or 0)
+        if reported_size > max_bytes:
+            for path in created_files:
+                path.unlink(missing_ok=True)
+            return [], (
+                f"Attachment '{safe_name}' exceeds DISCORD_MAX_ATTACHMENT_MB "
+                f"({max_mb:.1f} MB limit)."
+            )
+
+        try:
+            data = await att.read()
+        except Exception as exc:
+            for path in created_files:
+                path.unlink(missing_ok=True)
+            return [], f"Failed to download attachment '{safe_name}': {exc}"
+
+        if len(data) > max_bytes:
+            for path in created_files:
+                path.unlink(missing_ok=True)
+            return [], (
+                f"Attachment '{safe_name}' exceeds DISCORD_MAX_ATTACHMENT_MB "
+                f"({max_mb:.1f} MB limit)."
+            )
+
+        try:
+            saved_path = _open_unique_inbox_file(resolved_inbox, safe_name, data)
+        except OSError as exc:
+            for path in created_files:
+                path.unlink(missing_ok=True)
+            return [], f"Failed to save attachment '{safe_name}': {exc}"
+
+        created_files.append(saved_path)
+        rel_paths.append(f"inbox/{saved_path.name}")
+
+    return rel_paths, None
+
+
+def append_attachments_to_prompt(prompt: str, rel_paths: Sequence[str]) -> str:
+    if not rel_paths:
+        return prompt
+    listing = "\n".join(f"- {path}" for path in rel_paths)
+    base = prompt.strip() or "Inspect and summarize the attached file(s)."
+    return f"{base}\n\nAttached file(s) saved in workdir:\n{listing}"
 
 
 def _channel_matches(channel: discord.abc.Messageable, allowed: frozenset[int]) -> bool:
@@ -479,6 +591,8 @@ class GatewayBot(discord.Client):
             effort="Optional reasoning effort override.",
             workdir="Optional working directory path on the worker host.",
             conversation_id="Optional conversation ID to continue.",
+            verbose="Return full detailed output instead of terse 5-6 line summary.",
+            attachment="Optional file attachment saved into <workdir>/inbox/.",
         )
         @app_commands.autocomplete(model=_model_autocomplete)
         @app_commands.choices(
@@ -496,6 +610,8 @@ class GatewayBot(discord.Client):
             effort: app_commands.Choice[str] | None = None,
             workdir: str | None = None,
             conversation_id: str | None = None,
+            verbose: bool = False,
+            attachment: discord.Attachment | None = None,
         ) -> None:
             if not self.is_authorized(interaction):
                 await interaction.response.send_message("Not authorized.", ephemeral=True)
@@ -520,21 +636,45 @@ class GatewayBot(discord.Client):
                 await interaction.response.send_message(f"❌ {err}", ephemeral=True)
                 return
 
+            effective_prompt = prompt
+            deferred = False
+            if attachment is not None:
+                await interaction.response.defer()
+                deferred = True
+                rel_paths, att_err = await save_attachments_to_inbox(
+                    [attachment],
+                    resolved_workdir,
+                    max_bytes=self.config.max_attachment_bytes,
+                    workspace_root=self.config.workspace_root,
+                )
+                if att_err:
+                    await interaction.followup.send(f"❌ {att_err}", ephemeral=True)
+                    return
+                effective_prompt = append_attachments_to_prompt(prompt, rel_paths)
+
+            output_mode = "verbose" if verbose else "terse"
             task_id = await asyncio.to_thread(
                 queue_db.enqueue,
-                prompt,
+                effective_prompt,
                 resolved_workdir,
                 model=(model or "").strip() or None,
                 effort=effort.value if effort else None,
                 conversation_id=(conversation_id or "").strip() or None,
                 source="discord",
+                output_mode=output_mode,
             )
-            log(f"enqueued task #{task_id} via /ask by user={interaction.user.id}")
+            log(
+                f"enqueued task #{task_id} via /ask by user={interaction.user.id} "
+                f"(output_mode={output_mode})"
+            )
 
             task = await asyncio.to_thread(queue_db.get_task, task_id)
             initial = format_task_header(task or {"id": task_id, "status": "pending"})
-            await interaction.response.send_message(initial)
-            status_msg = await interaction.original_response()
+            if deferred:
+                status_msg = await interaction.followup.send(initial, wait=True)
+            else:
+                await interaction.response.send_message(initial)
+                status_msg = await interaction.original_response()
             await self._safe_add_reaction(status_msg, AUTO_STOP_EMOJI)
             assert interaction.channel is not None
             self._track_watcher(self._watch_task(task_id, status_msg, interaction.channel))
@@ -685,14 +825,59 @@ class GatewayBot(discord.Client):
             lines.append("You can also pass any model ID returned by `agy models`.")
             await interaction.response.send_message("\n".join(lines), ephemeral=True)
 
+        project_group = app_commands.Group(
+            name="project",
+            description="Manage project folders inside WORKSPACE_ROOT.",
+        )
+
+        @project_group.command(
+            name="create",
+            description="Create <slug>/inbox/ and an empty README.md inside WORKSPACE_ROOT.",
+        )
+        @app_commands.describe(slug="Project folder slug (letters, digits, '-' or '_').")
+        async def project_create_cmd(interaction: discord.Interaction, slug: str) -> None:
+            if not self.is_authorized(interaction):
+                await interaction.response.send_message("Not authorized.", ephemeral=True)
+                return
+
+            if self.config.workspace_root is None:
+                await interaction.response.send_message(
+                    "❌ `WORKSPACE_ROOT` must be configured to use `/project create`.",
+                    ephemeral=True,
+                )
+                return
+
+            project_dir, err = await asyncio.to_thread(
+                guardrails.ensure_project_dir,
+                self.config.workspace_root,
+                slug,
+                gateway_dir=Path(__file__).resolve().parent,
+                db_path=queue_db.DB_PATH,
+            )
+            if err or project_dir is None:
+                await interaction.response.send_message(
+                    f"❌ {err or 'Failed to create project.'}", ephemeral=True
+                )
+                return
+
+            cleaned_slug = project_dir.name
+            await interaction.response.send_message(
+                f"📁 Project `{cleaned_slug}` ready (`{cleaned_slug}/inbox/`, `{cleaned_slug}/README.md`).\n"
+                f"Use `/ask workdir:{cleaned_slug} ...` to run tasks inside it.",
+                ephemeral=True,
+            )
+
+        self.tree.add_command(project_group)
+
     async def on_message(self, message: discord.Message) -> None:
         if message.author.bot:
             return
         if not self._is_user_and_channel_allowed(message.author.id, message.channel):
             return
 
+        attachments = list(getattr(message, "attachments", ()) or ())
         prompt = (message.content or "").strip()
-        if not prompt:
+        if not prompt and not attachments:
             return
 
         # Case A: reply follow-up to a previous bot task result.
@@ -724,14 +909,15 @@ class GatewayBot(discord.Client):
         if not follow_up_conv_id and not is_listen_channel:
             return
 
-        verdict = guardrails.check_prompt_guardrails(
-            prompt,
-            enabled=self.config.guardrails_enabled,
-            extra_deny_patterns=self.config.extra_deny_patterns,
-        )
-        if not verdict.allowed:
-            await message.reply(f"🛡️ {verdict.reason}", mention_author=False)
-            return
+        if prompt:
+            verdict = guardrails.check_prompt_guardrails(
+                prompt,
+                enabled=self.config.guardrails_enabled,
+                extra_deny_patterns=self.config.extra_deny_patterns,
+            )
+            if not verdict.allowed:
+                await message.reply(f"🛡️ {verdict.reason}", mention_author=False)
+                return
 
         resolved_workdir, err = validate_workdir(
             None,
@@ -743,9 +929,22 @@ class GatewayBot(discord.Client):
             await message.reply(f"❌ {err}", mention_author=False)
             return
 
+        effective_prompt = prompt or "Inspect and summarize the attached file(s)."
+        if attachments:
+            rel_paths, att_err = await save_attachments_to_inbox(
+                attachments,
+                resolved_workdir,
+                max_bytes=self.config.max_attachment_bytes,
+                workspace_root=self.config.workspace_root,
+            )
+            if att_err:
+                await message.reply(f"❌ {att_err}", mention_author=False)
+                return
+            effective_prompt = append_attachments_to_prompt(effective_prompt, rel_paths)
+
         task_id = await asyncio.to_thread(
             queue_db.enqueue,
-            prompt,
+            effective_prompt,
             resolved_workdir,
             conversation_id=follow_up_conv_id,
             source="discord",
@@ -846,6 +1045,7 @@ class GatewayBot(discord.Client):
                 effort=orig.get("effort"),
                 conversation_id=orig.get("conversation_id"),
                 source="discord",
+                output_mode=orig.get("output_mode"),
             )
             log(
                 f"retried task #{task_id} -> #{new_task_id} via reaction "

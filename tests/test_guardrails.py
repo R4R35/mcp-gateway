@@ -250,6 +250,86 @@ class TestGuardrails(unittest.TestCase):
                 verdict = guardrails.check_prompt_guardrails(prompt, enabled=True)
                 self.assertFalse(verdict.allowed, f"Expected blocked: {prompt!r}")
 
+    def test_sanitize_filename(self) -> None:
+        self.assertEqual(guardrails.sanitize_filename("../../etc/passwd"), "passwd")
+        self.assertEqual(guardrails.sanitize_filename(r"C:\Windows\evil.txt"), "evil.txt")
+        self.assertEqual(guardrails.sanitize_filename(".env"), "env")
+        self.assertEqual(guardrails.sanitize_filename("CON.txt"), "_CON.txt")
+        self.assertEqual(guardrails.sanitize_filename("nul"), "_nul")
+        sanitized = guardrails.sanitize_filename("bad<>:name?.txt")
+        self.assertTrue(sanitized.endswith(".txt"))
+        for bad_char in "<>:?*":
+            self.assertNotIn(bad_char, sanitized)
+        for empty in ("", "...", "///", "   "):
+            with self.subTest(empty=empty):
+                self.assertEqual(guardrails.sanitize_filename(empty), "attachment")
+        long_name = "a" * 200 + ".md"
+        truncated = guardrails.sanitize_filename(long_name, max_len=40)
+        self.assertLessEqual(len(truncated), 40)
+        self.assertTrue(truncated.endswith(".md"))
+
+    def test_ensure_project_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            gw = base / "mcp-gateway"
+            ws = base / "workspace"
+            gw.mkdir()
+            ws.mkdir()
+
+            proj, err = guardrails.ensure_project_dir(ws, "flappy-bird", gateway_dir=gw)
+            self.assertIsNone(err)
+            assert proj is not None
+            self.assertEqual(proj, (ws / "flappy-bird").resolve())
+            self.assertTrue((proj / "inbox").is_dir())
+            readme = proj / "README.md"
+            self.assertTrue(readme.is_file())
+            self.assertEqual(readme.read_text(encoding="utf-8"), "")
+
+            # Re-running must not overwrite an existing README.md.
+            readme.write_text("# Keep me\n", encoding="utf-8")
+            proj2, err2 = guardrails.ensure_project_dir(ws, "flappy-bird", gateway_dir=gw)
+            self.assertIsNone(err2)
+            self.assertEqual(proj2, proj)
+            self.assertEqual(readme.read_text(encoding="utf-8"), "# Keep me\n")
+
+            # Invalid, traversal, and Windows reserved slugs rejected.
+            for bad_slug in ("", "..", "../escape", "a/b", r"a\b", "has space", "CON", ".hidden"):
+                with self.subTest(bad_slug=bad_slug):
+                    p_bad, e_bad = guardrails.ensure_project_dir(ws, bad_slug, gateway_dir=gw)
+                    self.assertIsNone(p_bad)
+                    self.assertIsNotNone(e_bad)
+
+            # Missing workspace_root or overlapping gateway_dir fails closed.
+            p_miss, e_miss = guardrails.ensure_project_dir(base / "missing", "demo")
+            self.assertIsNone(p_miss)
+            self.assertIsNotNone(e_miss)
+            p_gw, e_gw = guardrails.ensure_project_dir(gw, "demo", gateway_dir=gw)
+            self.assertIsNone(p_gw)
+            self.assertIsNotNone(e_gw)
+
+            # Symlink escape check (real symlink or fallback resolve mock on Windows).
+            outside = base / "outside"
+            outside.mkdir()
+            escape_slug = "escape-link"
+            escape_path = ws / escape_slug
+            try:
+                os.symlink(outside, escape_path, target_is_directory=True)
+                p_esc, e_esc = guardrails.ensure_project_dir(ws, escape_slug, gateway_dir=gw)
+                self.assertIsNone(p_esc)
+                self.assertIsNotNone(e_esc)
+            except (OSError, NotImplementedError):
+                orig_resolve = Path.resolve
+
+                def fake_resolve(self_path: Path, strict: bool = False) -> Path:
+                    if self_path.name == escape_slug:
+                        return orig_resolve(outside, strict=strict)
+                    return orig_resolve(self_path, strict=strict)
+
+                with patch.object(Path, "resolve", fake_resolve):
+                    p_esc, e_esc = guardrails.ensure_project_dir(ws, escape_slug, gateway_dir=gw)
+                self.assertIsNone(p_esc)
+                self.assertIsNotNone(e_esc)
+
 
 if __name__ == "__main__":
     unittest.main()
