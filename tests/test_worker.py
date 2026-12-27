@@ -48,6 +48,43 @@ class _BlockingPopen(_FakePopen):
         self.returncode = -15
 
 
+class _BlockingStdinStream:
+    def __init__(self, release_event: threading.Event, max_wait: float = 1.5) -> None:
+        self._release = release_event
+        self._max_wait = max_wait
+        self.closed = False
+        self.unblocked_by_release = False
+
+    def write(self, _data: str) -> int:
+        signaled = self._release.wait(timeout=self._max_wait)
+        if signaled:
+            self.unblocked_by_release = True
+            raise BrokenPipeError("child terminated")
+        raise TimeoutError("stdin write blocked until test ceiling")
+
+    def flush(self) -> None:
+        pass
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _BlockingStdinPopen(_BlockingPopen):
+    def __init__(self) -> None:
+        super().__init__()
+        self._release = threading.Event()
+        self.stdin = _BlockingStdinStream(self._release)  # type: ignore[assignment]
+
+    def terminate(self) -> None:
+        super().terminate()
+        self._release.set()
+
+    def kill(self) -> None:
+        self.terminated = True
+        self.returncode = -9
+        self._release.set()
+
+
 class TestWorker(unittest.TestCase):
     def test_build_agy_command_flags_and_prompt_modes(self) -> None:
         cfg = worker.WorkerConfig(
@@ -207,6 +244,45 @@ class TestWorker(unittest.TestCase):
         self.assertFalse(res.ok)
         self.assertTrue(res.cancelled)
         self.assertIn("cancel", res.error.lower())
+
+    def test_run_task_cancel_and_timeout_active_during_blocking_stdin(self) -> None:
+        long_prompt = "x" * (worker.MAX_ARG_PROMPT_LEN + 10)
+
+        # Cancellation must fire even while stdin.write() would otherwise block.
+        fake_cancel = _BlockingStdinPopen()
+        with patch("worker.subprocess.Popen", return_value=fake_cancel):
+            res_cancel = worker.run_task_with_agy(
+                {"id": 51, "prompt": long_prompt},
+                worker.WorkerConfig(output_mode="terse"),
+                agy_bin="agy.exe",
+                cancel_check=lambda: True,
+                cancel_poll_interval=0.05,
+            )
+        self.assertTrue(fake_cancel.terminated)
+        self.assertTrue(fake_cancel.stdin.unblocked_by_release)  # type: ignore[attr-defined]
+        self.assertFalse(res_cancel.ok)
+        self.assertTrue(res_cancel.cancelled)
+
+        # Timeout must fire even while stdin.write() would otherwise block.
+        fake_timeout = _BlockingStdinPopen()
+        clock_ticks = iter([100.0, 100.1, 102.0, 102.1, 102.2, 102.3])
+
+        def fake_monotonic() -> float:
+            return next(clock_ticks, 105.0)
+
+        with (
+            patch("worker.subprocess.Popen", return_value=fake_timeout),
+            patch("worker.time.monotonic", side_effect=fake_monotonic),
+        ):
+            res_timeout = worker.run_task_with_agy(
+                {"id": 52, "prompt": long_prompt},
+                worker.WorkerConfig(timeout=1, output_mode="terse"),
+                agy_bin="agy.exe",
+            )
+        self.assertTrue(fake_timeout.terminated)
+        self.assertTrue(fake_timeout.stdin.unblocked_by_release)  # type: ignore[attr-defined]
+        self.assertFalse(res_timeout.ok)
+        self.assertIn("timed out", res_timeout.error.lower())
 
     def test_run_task_blocks_dangerous_prompt_before_popen(self) -> None:
         with patch("worker.subprocess.Popen") as mock_popen:

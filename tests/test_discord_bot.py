@@ -4,9 +4,10 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, PropertyMock, patch
+from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 import discord_bot
+import guardrails
 import queue_db
 
 
@@ -466,6 +467,121 @@ class TestDiscordBot(unittest.TestCase):
                 else:
                     os.environ["QUEUE_DB_PATH"] = prev_db
                 queue_db.reload_db_path()
+
+    def test_save_attachments_removes_partial_file_on_write_or_close_error(self) -> None:
+        def make_att(name: str, data: bytes) -> SimpleNamespace:
+            return SimpleNamespace(
+                filename=name,
+                size=len(data),
+                read=AsyncMock(return_value=data),
+            )
+
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td) / "ws"
+            inbox = ws / "inbox"
+            inbox.mkdir(parents=True)
+            preexisting = inbox / "report.txt"
+            preexisting.write_bytes(b"original-keep")
+
+            # Simulate write() writing partial bytes then raising OSError on report_1.txt.
+            real_open_excl = guardrails.BoundDir.open_exclusive_binary
+
+            def failing_write_open(self_bound: guardrails.BoundDir, name: str):
+                fh = real_open_excl(self_bound, name)
+                if name == "report_1.txt":
+                    class _FailWriteWrapper:
+                        def write(self, data: bytes) -> int:
+                            fh.write(data[:4])
+                            raise OSError("disk full")
+
+                        def close(self) -> None:
+                            fh.close()
+                    return _FailWriteWrapper()
+                return fh
+
+            with patch.object(guardrails.BoundDir, "open_exclusive_binary", failing_write_open):
+                rel, err = asyncio.run(
+                    discord_bot.save_attachments_to_inbox(
+                        [make_att("report.txt", b"new-payload")],
+                        str(ws),
+                        max_bytes=1024,
+                        workspace_root=ws,
+                    )
+                )
+
+            self.assertEqual(rel, [])
+            self.assertIsNotNone(err)
+            # Partial file removed, pre-existing collision file preserved.
+            self.assertFalse((inbox / "report_1.txt").exists())
+            self.assertEqual(preexisting.read_bytes(), b"original-keep")
+
+            # Simulate close() raising OSError on second file in batch.
+            def failing_close_open(self_bound: guardrails.BoundDir, name: str):
+                fh = real_open_excl(self_bound, name)
+                if name == "second.txt":
+                    class _FailCloseWrapper:
+                        def write(self, data: bytes) -> int:
+                            return fh.write(data)
+
+                        def close(self) -> None:
+                            fh.close()
+                            raise OSError("flush failed on close")
+                    return _FailCloseWrapper()
+                return fh
+
+            with patch.object(guardrails.BoundDir, "open_exclusive_binary", failing_close_open):
+                rel2, err2 = asyncio.run(
+                    discord_bot.save_attachments_to_inbox(
+                        [make_att("first.txt", b"111"), make_att("second.txt", b"222")],
+                        str(ws),
+                        max_bytes=1024,
+                        workspace_root=ws,
+                    )
+                )
+
+            self.assertEqual(rel2, [])
+            self.assertIsNotNone(err2)
+            self.assertFalse((inbox / "first.txt").exists())
+            self.assertFalse((inbox / "second.txt").exists())
+            self.assertEqual(preexisting.read_bytes(), b"original-keep")
+
+    def test_save_attachments_uses_bound_dir_for_create_and_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td) / "ws"
+            ws.mkdir()
+
+            fake_inbox_bound = MagicMock(spec=guardrails.BoundDir)
+            fake_fh_ok = MagicMock()
+            fake_fh_fail = MagicMock()
+            fake_fh_fail.write.side_effect = OSError("boom")
+            fake_inbox_bound.open_exclusive_binary.side_effect = [fake_fh_ok, fake_fh_fail]
+            fake_inbox_bound.__enter__.return_value = fake_inbox_bound
+            fake_inbox_bound.__exit__.return_value = None
+
+            fake_wd_bound = MagicMock(spec=guardrails.BoundDir)
+            fake_wd_bound.ensure_subdir.return_value = fake_inbox_bound
+            fake_wd_bound.__enter__.return_value = fake_wd_bound
+            fake_wd_bound.__exit__.return_value = None
+
+            atts = [
+                SimpleNamespace(filename="a.txt", size=2, read=AsyncMock(return_value=b"ok")),
+                SimpleNamespace(filename="b.txt", size=2, read=AsyncMock(return_value=b"no")),
+            ]
+            with patch.object(guardrails.BoundDir, "open", return_value=fake_wd_bound):
+                rel, err = asyncio.run(
+                    discord_bot.save_attachments_to_inbox(
+                        atts,
+                        str(ws),
+                        max_bytes=1024,
+                        workspace_root=ws,
+                    )
+                )
+
+            self.assertEqual(rel, [])
+            self.assertIsNotNone(err)
+            fake_wd_bound.ensure_subdir.assert_called_once_with("inbox")
+            fake_inbox_bound.unlink_file.assert_any_call("b.txt")
+            fake_inbox_bound.unlink_file.assert_any_call("a.txt")
 
 
 if __name__ == "__main__":

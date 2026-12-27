@@ -306,6 +306,19 @@ def _read_stdout(
             pass
 
 
+def _write_stdin(stream: TextIO, text: str) -> None:
+    try:
+        stream.write(text)
+        stream.flush()
+    except (OSError, ValueError):
+        pass
+    finally:
+        try:
+            stream.close()
+        except (OSError, ValueError):
+            pass
+
+
 def _read_stderr(stream: TextIO, lines: list[str]) -> None:
     try:
         for raw_line in stream:
@@ -402,16 +415,14 @@ def run_task_with_agy(
             elapsed_sec=time.monotonic() - started,
         )
 
+    stdin_thread: threading.Thread | None = None
     if stdin_text is not None and proc.stdin is not None:
-        try:
-            proc.stdin.write(stdin_text)
-        except OSError:
-            pass
-        finally:
-            try:
-                proc.stdin.close()
-            except OSError:
-                pass
+        stdin_thread = threading.Thread(
+            target=_write_stdin,
+            args=(proc.stdin, stdin_text),
+            daemon=True,
+        )
+        stdin_thread.start()
 
     stdout_lines: list[str] = []
     stderr_lines: list[str] = []
@@ -477,6 +488,8 @@ def run_task_with_agy(
         terminate_process_tree(proc)
         raise
     finally:
+        if stdin_thread is not None:
+            stdin_thread.join(timeout=2.0)
         stdout_thread.join(timeout=2.0)
         stderr_thread.join(timeout=2.0)
 

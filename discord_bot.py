@@ -310,22 +310,33 @@ class BotConfig:
         )
 
 
-def _open_unique_inbox_file(inbox_dir: Path, filename: str, data: bytes) -> Path:
+def _write_unique_inbox_file(
+    bound_inbox: guardrails.BoundDir,
+    filename: str,
+    data: bytes,
+) -> str:
     stem = Path(filename).stem or "attachment"
     suffix = Path(filename).suffix
     counter = 0
     while True:
         candidate_name = filename if counter == 0 else f"{stem}_{counter}{suffix}"
-        target = inbox_dir / candidate_name
-        resolved_inbox = inbox_dir.resolve()
-        if target.is_symlink() or not target.resolve().is_relative_to(resolved_inbox):
-            raise OSError(f"Attachment path escapes inbox: {candidate_name}")
         try:
-            with target.open("xb") as fh:
-                fh.write(data)
-            return target
+            fh = bound_inbox.open_exclusive_binary(candidate_name)
         except FileExistsError:
             counter += 1
+            continue
+        try:
+            try:
+                fh.write(data)
+            finally:
+                fh.close()
+        except BaseException:
+            try:
+                bound_inbox.unlink_file(candidate_name)
+            except OSError:
+                pass
+            raise
+        return candidate_name
 
 
 async def save_attachments_to_inbox(
@@ -349,57 +360,55 @@ async def save_attachments_to_inbox(
         return [], err or "Working directory is required to store attachments."
 
     wd_path = Path(resolved_wd)
-    inbox_dir = wd_path / "inbox"
-    if inbox_dir.is_symlink():
-        return [], "Inbox directory cannot be a symlink."
-    try:
-        resolved_inbox = inbox_dir.resolve()
-        if not resolved_inbox.is_relative_to(wd_path):
-            return [], "Inbox directory escapes working directory."
-        resolved_inbox.mkdir(parents=True, exist_ok=True)
-    except OSError as exc:
-        return [], f"Failed to prepare inbox directory: {exc}"
-
-    created_files: list[Path] = []
+    boundary = workspace_root.resolve() if workspace_root is not None else wd_path
+    created_names: list[str] = []
     rel_paths: list[str] = []
     max_mb = max_bytes / (1024 * 1024)
 
-    for att in attachments:
-        raw_name = str(getattr(att, "filename", "attachment"))
-        safe_name = guardrails.sanitize_filename(raw_name)
-        reported_size = int(getattr(att, "size", 0) or 0)
-        if reported_size > max_bytes:
-            for path in created_files:
-                path.unlink(missing_ok=True)
-            return [], (
-                f"Attachment '{safe_name}' exceeds DISCORD_MAX_ATTACHMENT_MB "
-                f"({max_mb:.1f} MB limit)."
-            )
+    try:
+        with guardrails.BoundDir.open(wd_path, boundary=boundary) as bound_wd:
+            with bound_wd.ensure_subdir("inbox") as bound_inbox:
+                def _cleanup_created() -> None:
+                    for name in created_names:
+                        try:
+                            bound_inbox.unlink_file(name)
+                        except OSError:
+                            pass
 
-        try:
-            data = await att.read()
-        except Exception as exc:
-            for path in created_files:
-                path.unlink(missing_ok=True)
-            return [], f"Failed to download attachment '{safe_name}': {exc}"
+                for att in attachments:
+                    raw_name = str(getattr(att, "filename", "attachment"))
+                    safe_name = guardrails.sanitize_filename(raw_name)
+                    reported_size = int(getattr(att, "size", 0) or 0)
+                    if reported_size > max_bytes:
+                        _cleanup_created()
+                        return [], (
+                            f"Attachment '{safe_name}' exceeds DISCORD_MAX_ATTACHMENT_MB "
+                            f"({max_mb:.1f} MB limit)."
+                        )
 
-        if len(data) > max_bytes:
-            for path in created_files:
-                path.unlink(missing_ok=True)
-            return [], (
-                f"Attachment '{safe_name}' exceeds DISCORD_MAX_ATTACHMENT_MB "
-                f"({max_mb:.1f} MB limit)."
-            )
+                    try:
+                        data = await att.read()
+                    except Exception as exc:
+                        _cleanup_created()
+                        return [], f"Failed to download attachment '{safe_name}': {exc}"
 
-        try:
-            saved_path = _open_unique_inbox_file(resolved_inbox, safe_name, data)
-        except OSError as exc:
-            for path in created_files:
-                path.unlink(missing_ok=True)
-            return [], f"Failed to save attachment '{safe_name}': {exc}"
+                    if len(data) > max_bytes:
+                        _cleanup_created()
+                        return [], (
+                            f"Attachment '{safe_name}' exceeds DISCORD_MAX_ATTACHMENT_MB "
+                            f"({max_mb:.1f} MB limit)."
+                        )
 
-        created_files.append(saved_path)
-        rel_paths.append(f"inbox/{saved_path.name}")
+                    try:
+                        saved_name = _write_unique_inbox_file(bound_inbox, safe_name, data)
+                    except OSError as exc:
+                        _cleanup_created()
+                        return [], f"Failed to save attachment '{safe_name}': {exc}"
+
+                    created_names.append(saved_name)
+                    rel_paths.append(f"inbox/{saved_name}")
+    except OSError as exc:
+        return [], f"Failed to prepare inbox directory: {exc}"
 
     return rel_paths, None
 
