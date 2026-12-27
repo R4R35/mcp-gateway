@@ -197,6 +197,56 @@ class TestRouter(unittest.TestCase):
                 decision = router.route_task(prompt, router_config=self.cfg)
                 self.assertEqual(decision.tier, "simple")
 
+    def test_short_tech_definitions_route_to_simple_and_fast_lane(self) -> None:
+        simple_prompts = [
+            "Ce inseamna WAL mode in SQLite?",
+            "What is FastAPI?",
+            "Ce este PostgreSQL pe scurt?",
+        ]
+        for prompt in simple_prompts:
+            with self.subTest(simple_prompt=prompt):
+                decision = router.route_task(prompt, router_config=self.cfg)
+                self.assertEqual(decision.tier, "simple")
+                self.assertEqual(router.infer_task_lane(decision.tier), "fast")
+
+        medium_prompts = [
+            "Fix this bug in my SQLite pagination query.",
+            "Compare FastAPI vs Flask for a small REST API.",
+        ]
+        for prompt in medium_prompts:
+            with self.subTest(medium_prompt=prompt):
+                decision = router.route_task(prompt, router_config=self.cfg)
+                self.assertEqual(decision.tier, "medium")
+
+    def test_workdir_alone_does_not_bump_informational_or_web_queries_to_medium(self) -> None:
+        simple_with_workdir = [
+            "Cauta pe net ultimele stiri despre NVIDIA si da-mi linkuri",
+            "Search the web for Python 3.13 release notes and give me the URL",
+            "Cat costa un bilet de tren Bucuresti - Brasov?",
+            "Ce inseamna WAL mode in SQLite?",
+            "Check docs.python.org for asyncio release notes",
+        ]
+        for prompt in simple_with_workdir:
+            with self.subTest(simple_prompt=prompt):
+                decision = router.route_task(prompt, workdir=".", router_config=self.cfg)
+                self.assertEqual(decision.tier, "simple")
+                self.assertEqual(router.infer_task_lane(decision.tier), "fast")
+
+        medium_with_workdir = [
+            "Update app.ts",
+            "Inspect router.py",
+            "What does worker.py do?",
+            "Run the tests",
+            "Fix the handler in main.py",
+        ]
+        for prompt in medium_with_workdir:
+            with self.subTest(medium_prompt=prompt):
+                decision = router.route_task(prompt, workdir=".", router_config=self.cfg)
+                self.assertEqual(decision.tier, "medium")
+
+        orch_decision = router.route_task("Refactor auth", workdir=".", router_config=self.cfg)
+        self.assertEqual(orch_decision.tier, "orchestrator")
+
     def test_colloquial_ro_and_en_creation_routes_to_medium(self) -> None:
         prompts = [
             "fa mi un script care sorteaza fisierele dupa extensie",

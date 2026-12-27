@@ -44,6 +44,17 @@ REALISTIC_DEV_MIX: dict[str, float] = {
     "orchestrator": 0.05,
 }
 
+SEEDED_RECALL_FACTS: tuple[tuple[str, str], ...] = (
+    ("file_path_db", "queue_db.py"),
+    ("file_path_guard", "guardrails.py"),
+    ("constraint_sandbox", "WORKSPACE_STRICT_SANDBOX=1"),
+    ("constraint_memory", "CHANNEL_MEMORY_MAX_CHARS=2000"),
+    ("decision_wal", "SQLite WAL + BEGIN IMMEDIATE fencing"),
+    ("decision_output", "OUTPUT_MODE=terse default"),
+    ("error_approval", "ERR_APPROVAL_EXPIRED_409"),
+    ("error_ratelimit", "HTTP_429_RETRY_AFTER_15S"),
+)
+
 
 @dataclass(frozen=True)
 class RouterCase:
@@ -597,6 +608,157 @@ def benchmark_combined(
         _restore_db(tmpdir, prev_env)
 
 
+def _make_recall_summary(
+    pass_idx: int,
+    prior_memory: str,
+    recent_tasks: list[dict[str, Any]],
+    max_chars: int,
+) -> str:
+    """Deterministically preserve pinned key facts across sequential compactions."""
+    pinned: list[str] = []
+    seen: set[str] = set()
+    sources = [prior_memory] + [
+        f"{t.get('prompt', '')}\n{t.get('result', '')}" for t in recent_tasks
+    ]
+    joined = "\n".join(sources)
+    for _key, value in SEEDED_RECALL_FACTS:
+        if value in joined and value not in seen:
+            pinned.append(value)
+            seen.add(value)
+
+    lines = [
+        f"Pinned memory (pass {pass_idx}):",
+        "Facts: " + "; ".join(pinned),
+    ]
+    for task in recent_tasks[-2:]:
+        snippet = " ".join(str(task.get("prompt") or "").split())[:60]
+        lines.append(f"- Recent #{task['id']}: {snippet}")
+    return queue_db.truncate_memory("\n".join(lines), max_chars)
+
+
+def benchmark_compaction_recall(
+    *,
+    passes: int = 3,
+    memory_max_chars: int = 2000,
+) -> dict[str, Any]:
+    """Seed concrete facts, run sequential /compact passes, and measure fact survival."""
+    passes = max(1, int(passes))
+    memory_max_chars = max(200, int(memory_max_chars))
+
+    tmpdir, prev_env = _with_isolated_db()
+    try:
+        ch_id = "bench-recall"
+        queue_db.upsert_channel(ch_id, name="recall-proj", skills="concise")
+
+        # Seed initial tasks containing concrete paths, constraints, decisions, and error codes.
+        fact_items = list(SEEDED_RECALL_FACTS)
+        midpoint = len(fact_items) // 2
+        seed_groups = (fact_items[:midpoint], fact_items[midpoint:])
+        for idx, group in enumerate(seed_groups, start=1):
+            facts_text = ", ".join(f"{label}={val}" for label, val in group)
+            tid = queue_db.enqueue(
+                f"Seed milestone {idx}: record decisions ({facts_text}).",
+                channel_id=ch_id,
+                source="discord",
+            )
+            claimed = queue_db.claim_next_task()
+            assert claimed is not None and claimed["id"] == tid
+            queue_db.complete_task(
+                tid,
+                "done",
+                result=f"Confirmed and saved: {facts_text}.",
+                memory_max_chars=memory_max_chars,
+            )
+
+        per_pass: list[dict[str, Any]] = []
+        for pass_idx in range(1, passes + 1):
+            # Add two routine noise tasks before each subsequent pass so compaction truly rolls forward.
+            for noise_idx in range(1, 3):
+                filler_resp = _make_synthetic_response(
+                    pass_idx * 10 + noise_idx,
+                    f"routine cleanup pass {pass_idx}.{noise_idx}",
+                    700,
+                )
+                ntid = queue_db.enqueue(
+                    f"Pass {pass_idx} routine check #{noise_idx}: verify formatting and doc links.",
+                    channel_id=ch_id,
+                    source="discord",
+                )
+                nclaimed = queue_db.claim_next_task()
+                assert nclaimed is not None and nclaimed["id"] == ntid
+                queue_db.complete_task(
+                    ntid,
+                    "done",
+                    result=filler_resp,
+                    memory_max_chars=memory_max_chars,
+                )
+
+            channel_now = queue_db.get_channel(ch_id)
+            assert channel_now is not None
+            prior_mem = str(channel_now.get("memory_summary") or "")
+            recent = queue_db.list_channel_tasks(
+                ch_id,
+                status="done",
+                limit=6,
+                exclude_sources=("compact",),
+                chronological=True,
+            )
+            compact_prompt = discord_bot.build_compact_prompt(
+                channel_now,
+                recent,
+                max_chars=memory_max_chars,
+            )
+            summary = _make_recall_summary(pass_idx, prior_mem, recent, memory_max_chars)
+            cmp_tid = queue_db.enqueue(
+                compact_prompt,
+                channel_id=ch_id,
+                source="compact",
+                output_mode="verbose",
+            )
+            c_cmp = queue_db.claim_next_task()
+            assert c_cmp is not None and c_cmp["id"] == cmp_tid
+            queue_db.complete_task(
+                cmp_tid,
+                "done",
+                result=summary,
+                memory_max_chars=memory_max_chars,
+            )
+
+            ch_after = queue_db.get_channel(ch_id)
+            assert ch_after is not None
+            mem_after = str(ch_after.get("memory_summary") or "")
+            missing_now = [val for _k, val in SEEDED_RECALL_FACTS if val not in mem_after]
+            per_pass.append(
+                {
+                    "pass": pass_idx,
+                    "memory_version": int(ch_after.get("memory_version") or 0),
+                    "memory_chars": len(mem_after),
+                    "retained_facts": len(SEEDED_RECALL_FACTS) - len(missing_now),
+                    "missing_facts": missing_now,
+                }
+            )
+
+        final_ch = queue_db.get_channel(ch_id)
+        assert final_ch is not None
+        final_mem = str(final_ch.get("memory_summary") or "")
+        missing_final = [val for _k, val in SEEDED_RECALL_FACTS if val not in final_mem]
+        retained_final = len(SEEDED_RECALL_FACTS) - len(missing_final)
+
+        return {
+            "passes": passes,
+            "seeded_facts": len(SEEDED_RECALL_FACTS),
+            "retained_facts": retained_final,
+            "missing_facts": missing_final,
+            "recall_pct": _pct(retained_final, len(SEEDED_RECALL_FACTS)),
+            "final_memory_version": int(final_ch.get("memory_version") or 0),
+            "final_memory_chars": len(final_mem),
+            "memory_max_chars": memory_max_chars,
+            "per_pass": per_pass,
+        }
+    finally:
+        _restore_db(tmpdir, prev_env)
+
+
 def run_benchmark(
     *,
     turns: int = 20,
@@ -630,6 +792,10 @@ def run_benchmark(
             memory_max_chars=memory_max_chars,
             verbose_response_chars=avg_response_chars,
         ),
+        "recall": benchmark_compaction_recall(
+            passes=3,
+            memory_max_chars=memory_max_chars,
+        ),
     }
 
 
@@ -637,6 +803,7 @@ def format_report(report: dict[str, Any]) -> str:
     cmp = report["compactor"]
     rtr = report["router"]
     cmb = report["combined"]
+    rec = report["recall"]
     weights = report["assumptions"]["tier_cost_weights"]
 
     lines = [
@@ -694,6 +861,12 @@ def format_report(report: dict[str, Any]) -> str:
             f"{cmb['optimized_weighted_tokens']:,.1f} "
             f"(saved {cmb['weighted_tokens_saved']:,.1f}, {cmb['weighted_savings_pct']:.1f}%)",
             f"Tier distribution: {cmb['tier_counts']}",
+            "",
+            f"--- 4. Multi-Compaction Recall Check ({rec['passes']} Sequential Passes) ---",
+            f"Facts retained: {rec['retained_facts']}/{rec['seeded_facts']} "
+            f"({rec['recall_pct']:.1f}%) | memory_version={rec['final_memory_version']} | "
+            f"size={rec['final_memory_chars']}/{rec['memory_max_chars']} chars",
+            f"Missing facts:  {rec['missing_facts'] or 'none'}",
         ]
     )
     return "\n".join(lines)

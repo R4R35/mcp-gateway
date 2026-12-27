@@ -1,13 +1,16 @@
 import argparse
+import concurrent.futures
 import json
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -28,11 +31,15 @@ POLL_WAIT_SLICE_SEC = 0.2
 SUCCESS_STATUSES = {"", "SUCCESS", "OK", "COMPLETED"}
 DEFAULT_CHANNEL_MEMORY_MAX_CHARS = queue_db.DEFAULT_CHANNEL_MEMORY_MAX_CHARS
 DEFAULT_APPROVAL_TTL_SECONDS = queue_db.DEFAULT_APPROVAL_TTL_SECONDS
+DEFAULT_HEARTBEAT_INTERVAL = 15.0
+VALID_WORKER_LANES: tuple[str, ...] = queue_db.VALID_WORKER_LANES
 VALID_OUTPUT_MODES: tuple[str, ...] = ("terse", "verbose")
 TERSE_OUTPUT_INSTRUCTION = (
     "[Output instructions: Reply in at most 5-6 concise lines with the key outcome/summary. "
-    "Write lengthy technical details, implementation notes, or breakdowns into README.md "
-    "in the current working directory.]"
+    "For coding or project work, write lengthy technical details, implementation notes, or breakdowns "
+    "into README.md in the current working directory. "
+    "Do NOT create or modify any files (including README.md) for informational questions or web searches "
+    "unless the user explicitly asks for a file; include any relevant URLs directly in your reply.]"
 )
 _POPEN_CLS = subprocess.Popen
 
@@ -117,6 +124,10 @@ class WorkerConfig:
     channel_memory_max_chars: int = DEFAULT_CHANNEL_MEMORY_MAX_CHARS
     skills_dir: str | None = None
     approval_ttl_seconds: int = DEFAULT_APPROVAL_TTL_SECONDS
+    lane: str = "all"
+    concurrency: int = 1
+    heartbeat_interval: float = DEFAULT_HEARTBEAT_INTERVAL
+    recover_stale_after: int = 0
     check_security: bool = False
     once: bool = False
 
@@ -376,6 +387,22 @@ def _read_stderr(stream: TextIO, lines: list[str]) -> None:
             pass
 
 
+def _render_task_context(task: dict, config: WorkerConfig) -> str:
+    prompt = str(task["prompt"])
+    channel_id = (str(task.get("channel_id") or "").strip() or None)
+    if channel_id and str(task.get("source") or "") != "compact":
+        channel = queue_db.get_channel(channel_id)
+        if channel:
+            skills_path = Path(config.skills_dir) if config.skills_dir else None
+            return build_channel_context_prompt(
+                prompt,
+                channel,
+                skills_dir=skills_path,
+                memory_max_chars=config.channel_memory_max_chars,
+            )
+    return prompt
+
+
 def run_task_with_agy(
     task: dict,
     config: WorkerConfig,
@@ -422,39 +449,29 @@ def run_task_with_agy(
             elapsed_sec=time.monotonic() - started,
         )
 
-    prompt_with_context = prompt
-    channel_id = (str(task.get("channel_id") or "").strip() or None)
-    if channel_id and str(task.get("source") or "") != "compact":
-        channel = queue_db.get_channel(channel_id)
-        if channel:
-            skills_path = Path(config.skills_dir) if config.skills_dir else None
-            prompt_with_context = build_channel_context_prompt(
-                prompt,
-                channel,
-                skills_dir=skills_path,
-                memory_max_chars=config.channel_memory_max_chars,
+    prompt_with_context = _render_task_context(task, config)
+    ctx_hash = queue_db.compute_context_hash(prompt_with_context)
+    if prompt_with_context != prompt:
+        ctx_verdict = guardrails.classify_prompt_risk(
+            prompt_with_context,
+            enabled=config.guardrails_enabled,
+            extra_deny_patterns=guardrail_cfg.extra_deny_patterns,
+        )
+        if ctx_verdict.decision == "block":
+            return TaskRunResult(
+                ok=False,
+                error=f"Channel context blocked: {ctx_verdict.reason}",
+                elapsed_sec=time.monotonic() - started,
             )
-            if prompt_with_context != prompt:
-                ctx_verdict = guardrails.classify_prompt_risk(
-                    prompt_with_context,
-                    enabled=config.guardrails_enabled,
-                    extra_deny_patterns=guardrail_cfg.extra_deny_patterns,
-                )
-                if ctx_verdict.decision == "block":
-                    return TaskRunResult(
-                        ok=False,
-                        error=f"Channel context blocked: {ctx_verdict.reason}",
-                        elapsed_sec=time.monotonic() - started,
-                    )
-                if ctx_verdict.decision == "ask" and verdict.decision != "ask":
-                    verdict = ctx_verdict
+        if ctx_verdict.decision == "ask" and verdict.decision != "ask":
+            verdict = ctx_verdict
 
     if verdict.decision == "ask":
         approved = (
             has_approved
             if has_approved is not None
             else (
-                queue_db.has_approved_approval(int(task["id"]))
+                queue_db.has_approved_approval(int(task["id"]), context_hash=ctx_hash)
                 if task.get("id") is not None
                 else False
             )
@@ -470,6 +487,7 @@ def run_task_with_agy(
                     "reason": verdict.reason,
                     "requested_action": _preview(prompt, 300),
                     "rule": verdict.rule,
+                    "context_hash": ctx_hash,
                 },
             )
 
@@ -802,6 +820,33 @@ def parse_args(argv: list[str] | None = None) -> WorkerConfig:
         default=int((os.environ.get("APPROVAL_TTL_SECONDS") or str(DEFAULT_APPROVAL_TTL_SECONDS)).strip()),
         help="TTL in seconds before pending human-in-the-loop approvals expire and fail closed (env: APPROVAL_TTL_SECONDS).",
     )
+    lane_env = (os.environ.get("WORKER_LANE") or "all").strip().lower()
+    if lane_env not in VALID_WORKER_LANES:
+        lane_env = "all"
+    parser.add_argument(
+        "--lane",
+        choices=VALID_WORKER_LANES,
+        default=lane_env,
+        help="Queue lane to consume: 'all', 'fast', or 'heavy' (env: WORKER_LANE).",
+    )
+    parser.add_argument(
+        "--concurrency",
+        type=int,
+        default=int((os.environ.get("WORKER_CONCURRENCY") or "1").strip()),
+        help="Maximum concurrent tasks executed by this worker process (env: WORKER_CONCURRENCY).",
+    )
+    parser.add_argument(
+        "--heartbeat-interval",
+        type=float,
+        default=float((os.environ.get("WORKER_HEARTBEAT_INTERVAL") or str(DEFAULT_HEARTBEAT_INTERVAL)).strip()),
+        help="Seconds between task heartbeat DB updates while running (env: WORKER_HEARTBEAT_INTERVAL).",
+    )
+    parser.add_argument(
+        "--recover-stale-after",
+        type=int,
+        default=int((os.environ.get("WORKER_RECOVER_STALE_AFTER") or "0").strip()),
+        help="Requeue running tasks whose heartbeat is older than N seconds; 0 disables (env: WORKER_RECOVER_STALE_AFTER).",
+    )
     parser.add_argument(
         "--check-security",
         action="store_true",
@@ -836,6 +881,10 @@ def parse_args(argv: list[str] | None = None) -> WorkerConfig:
         channel_memory_max_chars=max(0, ns.channel_memory_max_chars),
         skills_dir=(ns.skills_dir or "").strip() or None,
         approval_ttl_seconds=max(1, ns.approval_ttl_seconds),
+        lane=ns.lane,
+        concurrency=max(1, ns.concurrency),
+        heartbeat_interval=max(0.0, ns.heartbeat_interval),
+        recover_stale_after=max(0, ns.recover_stale_after),
         check_security=bool(ns.check_security),
         once=ns.once,
     )
@@ -879,7 +928,52 @@ def validate_runtime_security(
                     "Use a dedicated non-admin OS user."
                 )
 
+    if config.recover_stale_after > 0:
+        if config.heartbeat_interval <= 0:
+            violations.append(
+                "--recover-stale-after requires --heartbeat-interval > 0."
+            )
+        elif config.recover_stale_after < 2 * config.heartbeat_interval:
+            violations.append(
+                f"--recover-stale-after ({config.recover_stale_after}s) must be at least "
+                f"2x --heartbeat-interval ({config.heartbeat_interval}s) to avoid false "
+                "stale recovery."
+            )
+
     return violations
+
+
+@contextmanager
+def _task_heartbeat(
+    task_id: int,
+    worker_id: str,
+    interval_sec: float,
+    stop_event: threading.Event | None = None,
+) -> Iterator[None]:
+    """Refresh task heartbeat_at in a cancellable daemon thread; always joins on exit."""
+    if interval_sec <= 0:
+        yield
+        return
+
+    done_event = threading.Event()
+    wait_sec = max(0.05, float(interval_sec))
+
+    def _beat() -> None:
+        while not done_event.wait(wait_sec):
+            if stop_event is not None and stop_event.is_set():
+                return
+            try:
+                queue_db.update_task_heartbeat(task_id, worker_id)
+            except Exception as exc:
+                log(f"Transient error updating heartbeat for task #{task_id}: {exc}")
+
+    thread = threading.Thread(target=_beat, daemon=True, name=f"hb-{task_id}")
+    thread.start()
+    try:
+        yield
+    finally:
+        done_event.set()
+        thread.join(timeout=2.0)
 
 
 def process_claimed_task(
@@ -894,11 +988,23 @@ def process_claimed_task(
     task_id = int(task["id"])
     prompt = str(task["prompt"])
     guardrail_cfg = guardrails.GuardrailConfig.from_env()
+    prompt_with_context = _render_task_context(task, config)
+    ctx_hash = queue_db.compute_context_hash(prompt_with_context)
     risk_verdict = guardrails.classify_prompt_risk(
         prompt,
         enabled=config.guardrails_enabled,
         extra_deny_patterns=guardrail_cfg.extra_deny_patterns,
     )
+    if risk_verdict.decision != "block" and prompt_with_context != prompt:
+        ctx_verdict = guardrails.classify_prompt_risk(
+            prompt_with_context,
+            enabled=config.guardrails_enabled,
+            extra_deny_patterns=guardrail_cfg.extra_deny_patterns,
+        )
+        if ctx_verdict.decision == "block":
+            risk_verdict = ctx_verdict
+        elif ctx_verdict.decision == "ask" and risk_verdict.decision != "ask":
+            risk_verdict = ctx_verdict
 
     if risk_verdict.decision == "block":
         final_status = queue_db.complete_task(
@@ -911,7 +1017,7 @@ def process_claimed_task(
         log(f"task #{task_id} blocked by guardrails (never approvable): {risk_verdict.reason}")
         return final_status or "failed"
 
-    approved = queue_db.has_approved_approval(task_id)
+    approved = queue_db.has_approved_approval(task_id, context_hash=ctx_hash)
     if risk_verdict.decision == "ask" and not approved:
         approval = queue_db.create_approval(
             task_id,
@@ -919,6 +1025,7 @@ def process_claimed_task(
             reason=risk_verdict.reason,
             requested_action=_preview(prompt, 300),
             ttl_seconds=config.approval_ttl_seconds,
+            context_hash=ctx_hash,
         )
         if approval is not None:
             log(
@@ -966,6 +1073,7 @@ def process_claimed_task(
             reason=str(outcome.approval["reason"]),
             requested_action=str(outcome.approval["requested_action"]),
             ttl_seconds=config.approval_ttl_seconds,
+            context_hash=str(outcome.approval.get("context_hash") or ctx_hash),
         )
         if approval is not None:
             log(
@@ -983,12 +1091,16 @@ def process_claimed_task(
         return "failed"
 
     if outcome.cancelled:
-        updated = queue_db.mark_task_cancelled(task_id, error=outcome.error)
+        updated = queue_db.mark_task_cancelled(
+            task_id,
+            error=outcome.error,
+            worker_id=task.get("worker_id"),
+        )
         log(
             f"task #{task_id} cancelled in {outcome.elapsed_sec:.2f}s "
             f"(db_updated={updated})"
         )
-        return "cancelled"
+        return "cancelled" if updated else "reclaimed"
 
     desired_status = "done" if outcome.ok else "failed"
     final_status = queue_db.complete_task(
@@ -1001,11 +1113,17 @@ def process_claimed_task(
         routed_model=decision.model,
         route_reason=decision.reason,
         memory_max_chars=config.channel_memory_max_chars,
+        worker_id=task.get("worker_id"),
     )
 
     conv_part = f" conv={outcome.conversation_id}" if outcome.conversation_id else ""
     tokens_part = f" tokens={outcome.tokens_used}" if outcome.tokens_used is not None else ""
-    if final_status == "done":
+    if final_status == "reclaimed":
+        log(
+            f"task #{task_id} reclaimed by another worker before completion "
+            f"(stale worker_id={task.get('worker_id')})"
+        )
+    elif final_status == "done":
         if str(task.get("source") or "") == "compact" and task.get("channel_id"):
             log(
                 f"task #{task_id} compacted memory for channel {task['channel_id']} "
@@ -1026,6 +1144,130 @@ def process_claimed_task(
             f"{conv_part}{tokens_part}: {_preview(outcome.error)}"
         )
     return final_status or desired_status
+
+
+def run_worker_loop(
+    config: WorkerConfig,
+    router_cfg: router.RouterConfig,
+    agy_bin: str,
+    *,
+    stop_event: threading.Event | None = None,
+    base_worker_id: str | None = None,
+) -> int:
+    """Poll queue.db with bounded concurrency, lane filtering, heartbeats, and graceful shutdown."""
+    active_stop = stop_event if stop_event is not None else threading.Event()
+    concurrency = max(1, int(config.concurrency))
+    base_id = (base_worker_id or f"{socket.gethostname()}-{os.getpid()}").strip()
+    active_futures: dict[concurrent.futures.Future[str], tuple[int, str]] = {}
+    free_slots: list[int] = list(range(concurrency))
+    once_error = False
+
+    def _run_slot(task: dict, slot_worker_id: str) -> str:
+        task_id = int(task["id"])
+        try:
+            with _task_heartbeat(
+                task_id,
+                slot_worker_id,
+                config.heartbeat_interval,
+                stop_event=active_stop,
+            ):
+                return process_claimed_task(
+                    task,
+                    config,
+                    router_cfg,
+                    agy_bin,
+                    stop_event=active_stop,
+                )
+        except InterruptedError:
+            final_status = queue_db.reconcile_interrupted_task(
+                task_id,
+                worker_id=slot_worker_id,
+            )
+            log(
+                f"task #{task_id} interrupted during shutdown "
+                f"(status={final_status})."
+            )
+            return final_status or "pending"
+
+    def _reap_done() -> None:
+        done = [fut for fut in active_futures if fut.done()]
+        for fut in done:
+            task_id, slot_wid = active_futures.pop(fut)
+            slot_idx = int(slot_wid.rsplit("-slot", 1)[-1]) if "-slot" in slot_wid else 0
+            free_slots.append(slot_idx)
+            try:
+                fut.result()
+            except Exception as exc:
+                log(f"Unexpected error in worker slot {slot_wid} (task #{task_id}): {exc}")
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as executor:
+        while not active_stop.is_set():
+            try:
+                _reap_done()
+
+                expired_count = queue_db.expire_stale_approvals()
+                if expired_count:
+                    log(f"Expired {expired_count} stale pending approval(s) (fail-closed).")
+
+                if config.recover_stale_after > 0:
+                    recovered = queue_db.recover_stale_running_tasks(config.recover_stale_after)
+                    if recovered["requeued"] or recovered["cancelled"]:
+                        log(
+                            f"Recovered stale tasks: requeued={recovered['requeued']}, "
+                            f"cancelled={recovered['cancelled']}"
+                        )
+
+                while free_slots and not active_stop.is_set():
+                    slot = free_slots.pop(0)
+                    slot_worker_id = f"{base_id}-slot{slot}"
+                    task = queue_db.claim_next_task(
+                        lane=config.lane,
+                        worker_id=slot_worker_id,
+                    )
+                    if not task:
+                        free_slots.insert(0, slot)
+                        break
+
+                    task_id = int(task["id"])
+                    log(
+                        f"task #{task_id} claimed by {slot_worker_id} "
+                        f"(lane={task.get('lane') or 'fast'}): {_preview(str(task['prompt']), 100)}"
+                    )
+                    fut = executor.submit(_run_slot, task, slot_worker_id)
+                    active_futures[fut] = (task_id, slot_worker_id)
+                    if config.once:
+                        break
+
+                if config.once:
+                    if not active_futures:
+                        log("Queue is empty (--once); exiting.")
+                        break
+                    concurrent.futures.wait(list(active_futures.keys()))
+                    _reap_done()
+                    break
+
+                if not active_futures:
+                    active_stop.wait(config.poll_interval)
+                else:
+                    concurrent.futures.wait(
+                        list(active_futures.keys()),
+                        timeout=min(0.5, max(0.05, config.poll_interval)),
+                        return_when=concurrent.futures.FIRST_COMPLETED,
+                    )
+                    _reap_done()
+            except Exception as exc:
+                log(f"Unexpected error in worker loop: {exc}")
+                if config.once:
+                    once_error = True
+                    break
+                active_stop.wait(config.poll_interval)
+
+        # Graceful shutdown: wait for all in-flight slots to finish / reconcile.
+        if active_futures:
+            concurrent.futures.wait(list(active_futures.keys()))
+            _reap_done()
+
+    return 1 if once_error else 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1104,6 +1346,9 @@ def main(argv: list[str] | None = None) -> int:
     log(
         "started | "
         f"agy={agy_bin} | db={queue_db.DB_PATH} | "
+        f"lane={config.lane} | concurrency={config.concurrency} | "
+        f"heartbeat={config.heartbeat_interval}s | "
+        f"recover_stale_after={config.recover_stale_after}s | "
         f"mode={config.mode or '<default>'} | model={config.model or '<default>'} | "
         f"smart_router={router_cfg.enabled} | llm_fallback={router_cfg.llm_fallback} | "
         f"workspace_root={config.workspace_root or '<unrestricted>'} | "
@@ -1113,50 +1358,14 @@ def main(argv: list[str] | None = None) -> int:
         f"shared_server={config.use_shared_server}"
     )
 
-    while not stop_event.is_set():
-        try:
-            expired_count = queue_db.expire_stale_approvals()
-            if expired_count:
-                log(f"Expired {expired_count} stale pending approval(s) (fail-closed).")
-
-            task = queue_db.claim_next_task()
-            if not task:
-                if config.once:
-                    log("Queue is empty (--once); exiting.")
-                    break
-                stop_event.wait(config.poll_interval)
-                continue
-
-            task_id = int(task["id"])
-            log(f"task #{task_id} claimed: {_preview(str(task['prompt']), 100)}")
-
-            try:
-                process_claimed_task(
-                    task,
-                    config,
-                    router_cfg,
-                    agy_bin,
-                    stop_event=stop_event,
-                )
-            except InterruptedError:
-                final_status = queue_db.reconcile_interrupted_task(task_id)
-                log(
-                    f"task #{task_id} interrupted during shutdown "
-                    f"(status={final_status})."
-                )
-                break
-
-            if config.once:
-                break
-
-        except Exception as exc:
-            log(f"Unexpected error in worker loop: {exc}")
-            if config.once:
-                return 1
-            stop_event.wait(config.poll_interval)
-
+    rc = run_worker_loop(
+        config,
+        router_cfg,
+        agy_bin,
+        stop_event=stop_event,
+    )
     log("stopped.")
-    return 0
+    return rc
 
 
 if __name__ == "__main__":

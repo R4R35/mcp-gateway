@@ -174,6 +174,43 @@ class TestMCPGateway(unittest.TestCase):
         self.assertIn("error", mcp_gateway.finish_task(cmp_tid, "done", result="poisoned memory"))
         self.assertEqual(queue_db.get_channel("500")["memory_summary"], "safe memory")  # type: ignore[index]
 
+    def test_cancel_task_parity_and_lane_filtering(self) -> None:
+        # 1) pending -> cancelled
+        t_pend = mcp_gateway.enqueue_task("What is a mutex?")["task_id"]
+        self.assertEqual(mcp_gateway.get_task_status(t_pend)["lane"], "fast")
+        self.assertEqual(mcp_gateway.cancel_task(t_pend), {"task_id": t_pend, "cancelled": True})
+        self.assertEqual(mcp_gateway.get_task_status(t_pend)["status"], "cancelled")
+
+        # 2) awaiting_approval -> cancelled (pending approval denied)
+        t_appr = mcp_gateway.enqueue_task("npm install lodash")["task_id"]
+        ap = queue_db.create_approval(
+            t_appr, risk_score=8, reason="pkg", requested_action="npm install lodash"
+        )
+        assert ap is not None
+        self.assertEqual(mcp_gateway.cancel_task(t_appr), {"task_id": t_appr, "cancelled": True})
+        self.assertEqual(mcp_gateway.get_task_status(t_appr)["status"], "cancelled")
+        self.assertIsNone(queue_db.get_pending_approval_for_task(t_appr))
+
+        # 3) running -> cancelling
+        t_run = mcp_gateway.enqueue_task("Audit security for SQL injection vulnerabilities", lane="heavy")["task_id"]
+        self.assertEqual(mcp_gateway.get_task_status(t_run)["lane"], "heavy")
+        claimed = mcp_gateway.claim_next_task()
+        assert claimed["id"] == t_run
+        self.assertEqual(mcp_gateway.cancel_task(t_run), {"task_id": t_run, "cancelled": True})
+        self.assertEqual(mcp_gateway.get_task_status(t_run)["status"], "cancelling")
+
+        # 4) list_tasks(lane=...) filtering
+        heavy_ids = {t["id"] for t in mcp_gateway.list_tasks(limit=20, lane="heavy")}
+        fast_ids = {t["id"] for t in mcp_gateway.list_tasks(limit=20, lane="fast")}
+        self.assertIn(t_run, heavy_ids)
+        self.assertNotIn(t_pend, heavy_ids)
+        self.assertIn(t_pend, fast_ids)
+        self.assertNotIn(t_run, fast_ids)
+
+        # 5) Invalid lane rejected at enqueue
+        bad = mcp_gateway.enqueue_task("hi", lane="turbo")
+        self.assertIn("error", bad)
+
 
 if __name__ == "__main__":
     unittest.main()

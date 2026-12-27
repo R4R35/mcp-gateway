@@ -1,6 +1,7 @@
 import os
 import sqlite3
 import tempfile
+import threading
 import time
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -111,6 +112,9 @@ class TestQueueDB(unittest.TestCase):
             "worker_version",
             "base_memory_version",
             "compact_upto_task_id",
+            "lane",
+            "worker_id",
+            "heartbeat_at",
         ):
             self.assertIn(col, row)
             self.assertIsNone(row[col])
@@ -178,6 +182,9 @@ class TestQueueDB(unittest.TestCase):
         self.assertIn("worker_version", row)
         self.assertIn("base_memory_version", row)
         self.assertIn("compact_upto_task_id", row)
+        self.assertIn("lane", row)
+        self.assertIn("worker_id", row)
+        self.assertIn("heartbeat_at", row)
         self.assertIsNone(row["routed_model"])
         self.assertIsNone(row["route_reason"])
         self.assertIsNone(row["output_mode"])
@@ -185,6 +192,9 @@ class TestQueueDB(unittest.TestCase):
         self.assertIsNone(row["worker_version"])
         self.assertIsNone(row["base_memory_version"])
         self.assertIsNone(row["compact_upto_task_id"])
+        self.assertIsNone(row["lane"])
+        self.assertIsNone(row["worker_id"])
+        self.assertIsNone(row["heartbeat_at"])
 
     def test_claim_fifo_requeue_and_finish_if_running_coalesce(self) -> None:
         queue_db.init_db()
@@ -728,6 +738,7 @@ class TestQueueDB(unittest.TestCase):
                 "decided_by",
                 "decided_at",
                 "created_at",
+                "context_hash",
             },
         )
 
@@ -869,6 +880,175 @@ class TestQueueDB(unittest.TestCase):
         self.assertTrue(queue_db.cancel_task(tid5))
         self.assertEqual(queue_db.get_task(tid5)["status"], "cancelled")  # type: ignore[index]
         self.assertIsNone(queue_db.get_pending_approval_for_task(tid5))
+
+    def test_concurrent_claim_next_task_no_duplicates_or_lock_errors(self) -> None:
+        queue_db.init_db()
+        expected_ids = [
+            queue_db.enqueue(f"task {i}", lane=("heavy" if i % 3 == 0 else "fast"))
+            for i in range(20)
+        ]
+
+        claimed_by_thread: list[list[int]] = [[], [], [], []]
+        errors: list[BaseException] = []
+        barrier = threading.Barrier(4)
+
+        def racer(idx: int) -> None:
+            try:
+                barrier.wait(timeout=5.0)
+                while True:
+                    task = queue_db.claim_next_task(worker_id=f"w-{idx}")
+                    if not task:
+                        break
+                    claimed_by_thread[idx].append(int(task["id"]))
+                    self.assertEqual(task["worker_id"], f"w-{idx}")
+                    self.assertTrue(task["heartbeat_at"])
+            except BaseException as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=racer, args=(i,)) for i in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10.0)
+
+        self.assertEqual(errors, [])
+        all_claimed = [tid for bucket in claimed_by_thread for tid in bucket]
+        self.assertEqual(len(all_claimed), 20)
+        self.assertEqual(sorted(all_claimed), sorted(expected_ids))
+
+    def test_lane_isolation_fast_and_heavy(self) -> None:
+        queue_db.init_db()
+        t_heavy = queue_db.enqueue("hard 1", lane="heavy")
+        t_fast = queue_db.enqueue("fast 1", lane="fast")
+
+        # Claiming heavy leaves fast ready and claimable by a fast worker.
+        c_heavy = queue_db.claim_next_task(lane="heavy", worker_id="w-heavy")
+        assert c_heavy is not None
+        self.assertEqual(c_heavy["id"], t_heavy)
+
+        c_fast = queue_db.claim_next_task(lane="fast", worker_id="w-fast")
+        assert c_fast is not None
+        self.assertEqual(c_fast["id"], t_fast)
+
+        t_heavy2 = queue_db.enqueue("hard 2", lane="heavy")
+        self.assertIsNone(queue_db.claim_next_task(lane="fast", worker_id="w-fast"))
+
+        t_fast2 = queue_db.enqueue("fast 2", lane="fast")
+        c_heavy2 = queue_db.claim_next_task(lane="heavy", worker_id="w-heavy")
+        assert c_heavy2 is not None
+        self.assertEqual(c_heavy2["id"], t_heavy2)
+
+        fast_ids = {t["id"] for t in queue_db.list_tasks(limit=20, lane="fast")}
+        heavy_ids = {t["id"] for t in queue_db.list_tasks(limit=20, lane="heavy")}
+        self.assertEqual(fast_ids, {t_fast, t_fast2})
+        self.assertEqual(heavy_ids, {t_heavy, t_heavy2})
+
+    def test_heartbeat_and_stale_running_task_recovery(self) -> None:
+        queue_db.init_db()
+        t0 = datetime(2026, 12, 27, 13, 0, 0, tzinfo=timezone.utc)
+
+        t_fresh = queue_db.enqueue("fresh")
+        t_stale_run = queue_db.enqueue("stale running")
+        t_stale_cancel = queue_db.enqueue("stale cancelling")
+
+        c1 = queue_db.claim_next_task(worker_id="w-1", now=t0)
+        c2 = queue_db.claim_next_task(worker_id="w-2", now=t0)
+        c3 = queue_db.claim_next_task(worker_id="w-3", now=t0)
+        assert c1 and c2 and c3
+
+        # Refresh heartbeat for t_fresh only, cancel t_stale_cancel.
+        self.assertTrue(
+            queue_db.update_task_heartbeat(t_fresh, "w-1", now=t0 + timedelta(seconds=50))
+        )
+        self.assertFalse(
+            queue_db.update_task_heartbeat(t_fresh, "wrong-worker", now=t0 + timedelta(seconds=55))
+        )
+        self.assertTrue(queue_db.cancel_task(t_stale_cancel))
+
+        stats = queue_db.recover_stale_running_tasks(60, now=t0 + timedelta(seconds=65))
+        self.assertEqual(stats, {"requeued": 1, "cancelled": 1})
+
+        r_fresh = queue_db.get_task(t_fresh)
+        r_run = queue_db.get_task(t_stale_run)
+        r_cancel = queue_db.get_task(t_stale_cancel)
+        assert r_fresh and r_run and r_cancel
+
+        self.assertEqual(r_fresh["status"], "running")
+        self.assertEqual(r_fresh["worker_id"], "w-1")
+
+        self.assertEqual(r_run["status"], "pending")
+        self.assertIsNone(r_run["worker_id"])
+        self.assertIsNone(r_run["heartbeat_at"])
+        self.assertIsNone(r_run["worker_version"])
+
+        self.assertEqual(r_cancel["status"], "cancelled")
+        self.assertIsNone(r_cancel["worker_id"])
+        self.assertIsNone(r_cancel["heartbeat_at"])
+
+    def test_approval_context_hash_binding(self) -> None:
+        queue_db.init_db()
+        h_a = queue_db.compute_context_hash("context A")
+        h_b = queue_db.compute_context_hash("context B")
+        self.assertNotEqual(h_a, h_b)
+
+        tid = queue_db.enqueue("run pip install requests")
+        ap = queue_db.create_approval(
+            tid,
+            risk_score=8,
+            reason="pkg",
+            requested_action="pip install requests",
+            context_hash=h_a,
+        )
+        assert ap is not None
+        self.assertEqual(ap["context_hash"], h_a)
+        queue_db.resolve_approval(ap["id"], "approved", "100")
+
+        self.assertTrue(queue_db.has_approved_approval(tid, context_hash=h_a))
+        self.assertFalse(queue_db.has_approved_approval(tid, context_hash=h_b))
+
+    def test_zombie_worker_fencing_blocks_stale_completion_cancel_and_reconcile(self) -> None:
+        queue_db.init_db()
+        t0 = datetime(2026, 12, 27, 14, 0, 0, tzinfo=timezone.utc)
+        tid = queue_db.enqueue("important job")
+
+        c_zombie = queue_db.claim_next_task(worker_id="w-zombie", now=t0)
+        assert c_zombie is not None and c_zombie["id"] == tid
+
+        # Stale recovery requeues the task and a fresh worker claims it.
+        stats = queue_db.recover_stale_running_tasks(60, now=t0 + timedelta(seconds=65))
+        self.assertEqual(stats, {"requeued": 1, "cancelled": 0})
+        c_fresh = queue_db.claim_next_task(worker_id="w-fresh", now=t0 + timedelta(seconds=70))
+        assert c_fresh is not None and c_fresh["id"] == tid
+
+        # Late zombie calls must all be fenced off without disturbing w-fresh.
+        self.assertFalse(queue_db.update_task_heartbeat(tid, "w-zombie", now=t0 + timedelta(seconds=75)))
+        self.assertEqual(
+            queue_db.complete_task(tid, "done", result="zombie result", worker_id="w-zombie"),
+            "reclaimed",
+        )
+        self.assertFalse(
+            queue_db.mark_task_cancelled(tid, error="zombie cancel", worker_id="w-zombie")
+        )
+        self.assertEqual(
+            queue_db.reconcile_interrupted_task(tid, worker_id="w-zombie"),
+            "reclaimed",
+        )
+
+        mid = queue_db.get_task(tid)
+        assert mid is not None
+        self.assertEqual(mid["status"], "running")
+        self.assertEqual(mid["worker_id"], "w-fresh")
+        self.assertIsNone(mid["result"])
+
+        # Legitimate owning worker completes cleanly.
+        self.assertEqual(
+            queue_db.complete_task(tid, "done", result="fresh result", worker_id="w-fresh"),
+            "done",
+        )
+        final = queue_db.get_task(tid)
+        assert final is not None
+        self.assertEqual(final["status"], "done")
+        self.assertEqual(final["result"], "fresh result")
 
 
 if __name__ == "__main__":
