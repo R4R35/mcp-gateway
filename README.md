@@ -1,5 +1,7 @@
 # mcp-gateway
 
+[![CI](https://github.com/R4R35/mcp-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/R4R35/mcp-gateway/actions/workflows/ci.yml)
+
 A lightweight local **Model Context Protocol (MCP)** task queue server and optional **Discord bot** frontend paired with a headless worker powered by SQLite (WAL mode) and the Antigravity CLI (`agy`).
 
 Enqueue prompts from any MCP-compatible client or from Discord, execute them asynchronously through `agy` in the background, and retrieve results directly from the queue database.
