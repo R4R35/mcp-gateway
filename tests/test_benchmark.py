@@ -42,7 +42,8 @@ class TestBenchmark(unittest.TestCase):
 
         self.assertEqual(res["routing_tokens_spent"], 0)
         self.assertGreaterEqual(res["total_prompts"], 20)
-        self.assertGreaterEqual(res["accuracy_pct"], 85.0)
+        self.assertEqual(res["accuracy_pct"], 100.0)
+        self.assertEqual(res["misclassifications"], [])
         for tier in ("simple", "medium", "hard", "orchestrator"):
             self.assertGreater(res["tier_counts"].get(tier, 0), 0)
         self.assertGreater(res["savings_vs_always_hard_pct"], 0.0)
@@ -50,6 +51,22 @@ class TestBenchmark(unittest.TestCase):
         mix = res["realistic_dev_mix"]
         self.assertGreater(mix["savings_vs_always_hard_pct"], 30.0)
         self.assertGreater(mix["savings_vs_always_orchestrator_pct"], 50.0)
+
+    def test_benchmark_compaction_recall_three_passes(self) -> None:
+        prev_env = os.environ.get("QUEUE_DB_PATH")
+        prev_db_path = queue_db.DB_PATH
+
+        res = benchmark.benchmark_compaction_recall(passes=3, memory_max_chars=2000)
+
+        self.assertEqual(os.environ.get("QUEUE_DB_PATH"), prev_env)
+        self.assertEqual(queue_db.DB_PATH, prev_db_path)
+
+        self.assertEqual(res["passes"], 3)
+        self.assertGreaterEqual(res["seeded_facts"], 6)
+        self.assertEqual(res["recall_pct"], 100.0)
+        self.assertEqual(res["missing_facts"], [])
+        self.assertEqual(res["final_memory_version"], 3)
+        self.assertLessEqual(res["final_memory_chars"], 2000)
 
     def test_benchmark_combined_saves_raw_and_weighted_tokens(self) -> None:
         prev_env = os.environ.get("QUEUE_DB_PATH")
@@ -76,7 +93,7 @@ class TestBenchmark(unittest.TestCase):
             rc_json = benchmark.main(["--turns", "12", "--compact-every", "4", "--json"])
         self.assertEqual(rc_json, 0)
         payload = json.loads(buf_json.getvalue())
-        for key in ("assumptions", "compactor", "router", "combined"):
+        for key in ("assumptions", "compactor", "router", "combined", "recall"):
             self.assertIn(key, payload)
 
         buf_text = io.StringIO()
@@ -87,6 +104,7 @@ class TestBenchmark(unittest.TestCase):
         self.assertIn("Compactor", text)
         self.assertIn("Router", text)
         self.assertIn("Combined", text)
+        self.assertIn("Recall", text)
 
 
 if __name__ == "__main__":

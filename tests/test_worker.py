@@ -6,6 +6,7 @@ import sqlite3
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -558,6 +559,9 @@ class TestWorker(unittest.TestCase):
         terse_print = next(arg for arg in terse_cmd if arg.startswith("--print="))
         self.assertIn("5-6", terse_print)
         self.assertIn("README.md", terse_print)
+        self.assertIn("Do NOT create or modify any files (including README.md)", terse_print)
+        self.assertIn("informational questions or web searches", terse_print)
+        self.assertIn("URLs directly in your reply", terse_print)
         self.assertIn("Build a parser", terse_print)
 
         with patch(
@@ -853,6 +857,299 @@ class TestWorker(unittest.TestCase):
                 future = datetime.now(timezone.utc) + timedelta(seconds=601)
                 self.assertEqual(queue_db.expire_stale_approvals(now=future), 1)
                 self.assertEqual(queue_db.get_task(t_exp)["status"], "cancelled")  # type: ignore[index]
+            finally:
+                if prev_db is None:
+                    os.environ.pop("QUEUE_DB_PATH", None)
+                else:
+                    os.environ["QUEUE_DB_PATH"] = prev_db
+                queue_db.reload_db_path()
+
+    def test_parse_args_lane_concurrency_heartbeat_and_stale_recovery(self) -> None:
+        with patch.dict(
+            os.environ,
+            {
+                "WORKER_LANE": "",
+                "WORKER_CONCURRENCY": "",
+                "WORKER_HEARTBEAT_INTERVAL": "",
+                "WORKER_RECOVER_STALE_AFTER": "",
+            },
+            clear=False,
+        ):
+            cfg = worker.parse_args([])
+            self.assertEqual(cfg.lane, "all")
+            self.assertEqual(cfg.concurrency, 1)
+            self.assertEqual(cfg.heartbeat_interval, 15.0)
+            self.assertEqual(cfg.recover_stale_after, 0)
+
+            cfg_cli = worker.parse_args(
+                [
+                    "--lane", "fast",
+                    "--concurrency", "3",
+                    "--heartbeat-interval", "5",
+                    "--recover-stale-after", "120",
+                ]
+            )
+            self.assertEqual(cfg_cli.lane, "fast")
+            self.assertEqual(cfg_cli.concurrency, 3)
+            self.assertEqual(cfg_cli.heartbeat_interval, 5.0)
+            self.assertEqual(cfg_cli.recover_stale_after, 120)
+
+    def test_worker_bounded_concurrency_and_lane_execution(self) -> None:
+        prev_db = os.environ.get("QUEUE_DB_PATH")
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            ws = base / "ws"
+            ws.mkdir()
+            os.environ["QUEUE_DB_PATH"] = str(base / "worker_conc.db")
+            queue_db.reload_db_path()
+            try:
+                queue_db.init_db()
+                t_fast1 = queue_db.enqueue("say one", workdir=str(ws), lane="fast")
+                t_fast2 = queue_db.enqueue("say two", workdir=str(ws), lane="fast")
+                t_heavy = queue_db.enqueue("deep audit", workdir=str(ws), lane="heavy")
+
+                both_started = threading.Barrier(2, timeout=5.0)
+                stop_event = threading.Event()
+                done_count = {"n": 0}
+                lock = threading.Lock()
+
+                def fake_run(task, config, stop_event=None, agy_bin=None, resolved_model=None, cancel_check=None, cancel_poll_interval=0.5, has_approved=None):
+                    both_started.wait()
+                    with lock:
+                        done_count["n"] += 1
+                        if done_count["n"] >= 2:
+                            # Signal stop once both fast tasks entered concurrently.
+                            pass
+                    return worker.TaskRunResult(ok=True, result=f"ok {task['id']}", elapsed_sec=0.01)
+
+                cfg = worker.WorkerConfig(
+                    workspace_root=str(ws),
+                    lane="fast",
+                    concurrency=2,
+                    poll_interval=0.05,
+                    heartbeat_interval=0.05,
+                    once=False,
+                )
+                r_cfg = router.RouterConfig(enabled=True, llm_fallback=False)
+
+                def stopper() -> None:
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline:
+                        if (
+                            queue_db.get_task(t_fast1)["status"] == "done"  # type: ignore[index]
+                            and queue_db.get_task(t_fast2)["status"] == "done"  # type: ignore[index]
+                        ):
+                            stop_event.set()
+                            return
+                        time.sleep(0.02)
+                    stop_event.set()
+
+                t_stop = threading.Thread(target=stopper, daemon=True)
+                t_stop.start()
+                with patch("worker.run_task_with_agy", side_effect=fake_run):
+                    rc = worker.run_worker_loop(
+                        cfg, r_cfg, "agy.exe", stop_event=stop_event, base_worker_id="bw"
+                    )
+                t_stop.join(timeout=2.0)
+
+                self.assertEqual(rc, 0)
+                self.assertEqual(queue_db.get_task(t_fast1)["status"], "done")  # type: ignore[index]
+                self.assertEqual(queue_db.get_task(t_fast2)["status"], "done")  # type: ignore[index]
+                # Heavy task was NOT claimed by the fast worker.
+                self.assertEqual(queue_db.get_task(t_heavy)["status"], "pending")  # type: ignore[index]
+            finally:
+                if prev_db is None:
+                    os.environ.pop("QUEUE_DB_PATH", None)
+                else:
+                    os.environ["QUEUE_DB_PATH"] = prev_db
+                queue_db.reload_db_path()
+
+    def test_worker_heartbeat_and_shutdown_cleanup_on_cancel_and_error(self) -> None:
+        prev_db = os.environ.get("QUEUE_DB_PATH")
+        with tempfile.TemporaryDirectory() as td:
+            os.environ["QUEUE_DB_PATH"] = str(Path(td) / "worker_hb.db")
+            queue_db.reload_db_path()
+            try:
+                queue_db.init_db()
+                tid = queue_db.enqueue("hb task")
+                claimed = queue_db.claim_next_task(worker_id="hb-w1")
+                assert claimed is not None
+                hb_initial = claimed["heartbeat_at"]
+
+                threads_before = threading.active_count()
+                hb_fired = threading.Event()
+                real_update_hb = queue_db.update_task_heartbeat
+
+                def spy_update_hb(task_id: int, worker_id: str = "", **kwargs):
+                    ok = real_update_hb(task_id, worker_id, **kwargs)
+                    hb_fired.set()
+                    return ok
+
+                with patch.object(queue_db, "update_task_heartbeat", side_effect=spy_update_hb):
+                    with self.assertRaises(RuntimeError):
+                        with worker._task_heartbeat(tid, "hb-w1", interval_sec=0.05):
+                            self.assertTrue(hb_fired.wait(timeout=3.0))
+                            raise RuntimeError("boom")
+
+                # Heartbeat thread must have been joined even after exception.
+                self.assertEqual(threading.active_count(), threads_before)
+                hb_after = queue_db.get_task(tid)["heartbeat_at"]  # type: ignore[index]
+                self.assertGreater(hb_after, hb_initial)
+            finally:
+                if prev_db is None:
+                    os.environ.pop("QUEUE_DB_PATH", None)
+                else:
+                    os.environ["QUEUE_DB_PATH"] = prev_db
+                queue_db.reload_db_path()
+
+    def test_worker_context_hash_invalidates_approval_when_memory_changes(self) -> None:
+        prev_db = os.environ.get("QUEUE_DB_PATH")
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            ws = base / "ws"
+            ws.mkdir()
+            os.environ["QUEUE_DB_PATH"] = str(base / "worker_ctxhash.db")
+            queue_db.reload_db_path()
+            try:
+                queue_db.init_db()
+                queue_db.upsert_channel(
+                    "800",
+                    name="hash-ch",
+                    default_workdir=str(ws),
+                    memory_summary="Initial note.",
+                )
+                cfg = worker.WorkerConfig(
+                    workspace_root=str(ws),
+                    guardrails_enabled=True,
+                    output_mode="verbose",
+                )
+                r_cfg = router.RouterConfig(enabled=True, llm_fallback=False)
+
+                tid = queue_db.enqueue(
+                    "run pip install requests",
+                    workdir=str(ws),
+                    channel_id="800",
+                    output_mode="verbose",
+                )
+                c1 = queue_db.claim_next_task(worker_id="w-h1")
+                assert c1 is not None
+                self.assertEqual(
+                    worker.process_claimed_task(c1, cfg, r_cfg, "agy.exe"),
+                    "awaiting_approval",
+                )
+                ap1 = queue_db.get_pending_approval_for_task(tid)
+                assert ap1 is not None
+                self.assertTrue(ap1["context_hash"])
+                queue_db.resolve_approval(ap1["id"], "approved", "100")
+
+                # Mutate channel memory BEFORE resumed task runs -> approval hash mismatch!
+                queue_db.update_channel_memory("800", "Updated memory with extra step.", max_chars=2000)
+
+                c2 = queue_db.claim_next_task(worker_id="w-h2")
+                assert c2 is not None
+                with patch("worker.subprocess.Popen") as mock_popen:
+                    st2 = worker.process_claimed_task(c2, cfg, r_cfg, "agy.exe")
+                mock_popen.assert_not_called()
+                self.assertEqual(st2, "awaiting_approval")
+
+                ap2 = queue_db.get_pending_approval_for_task(tid)
+                assert ap2 is not None
+                self.assertNotEqual(ap2["context_hash"], ap1["context_hash"])
+                queue_db.resolve_approval(ap2["id"], "approved", "100")
+
+                c3 = queue_db.claim_next_task(worker_id="w-h3")
+                assert c3 is not None
+                ok_stdout = json.dumps({"status": "SUCCESS", "response": "done"})
+                with patch(
+                    "worker.subprocess.Popen",
+                    return_value=_FakePopen(stdout_text=ok_stdout + "\n"),
+                ) as mock_popen_ok:
+                    st3 = worker.process_claimed_task(c3, cfg, r_cfg, "agy.exe")
+                mock_popen_ok.assert_called_once()
+                self.assertEqual(st3, "done")
+            finally:
+                if prev_db is None:
+                    os.environ.pop("QUEUE_DB_PATH", None)
+                else:
+                    os.environ["QUEUE_DB_PATH"] = prev_db
+                queue_db.reload_db_path()
+
+    def test_validate_runtime_security_rejects_unsafe_stale_vs_heartbeat_ratio(self) -> None:
+        bad_ratio = worker.WorkerConfig(heartbeat_interval=15.0, recover_stale_after=10)
+        v_bad = worker.validate_runtime_security(bad_ratio)
+        self.assertTrue(any("2x" in v or "heartbeat" in v.lower() for v in v_bad))
+
+        bad_no_hb = worker.WorkerConfig(heartbeat_interval=0.0, recover_stale_after=60)
+        v_no_hb = worker.validate_runtime_security(bad_no_hb)
+        self.assertTrue(any("heartbeat" in v.lower() for v in v_no_hb))
+
+        ok_ratio = worker.WorkerConfig(heartbeat_interval=15.0, recover_stale_after=30)
+        self.assertEqual(worker.validate_runtime_security(ok_ratio), [])
+
+        ok_disabled = worker.WorkerConfig(heartbeat_interval=15.0, recover_stale_after=0)
+        self.assertEqual(worker.validate_runtime_security(ok_disabled), [])
+
+    def test_worker_multi_slot_shutdown_terminates_all_active_children(self) -> None:
+        prev_db = os.environ.get("QUEUE_DB_PATH")
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            ws = base / "ws"
+            ws.mkdir()
+            os.environ["QUEUE_DB_PATH"] = str(base / "worker_shutdown.db")
+            queue_db.reload_db_path()
+            try:
+                queue_db.init_db()
+                t1 = queue_db.enqueue("long task one", workdir=str(ws), lane="fast")
+                t2 = queue_db.enqueue("long task two", workdir=str(ws), lane="fast")
+
+                spawned_lock = threading.Lock()
+                spawned_procs: list[_BlockingPopen] = []
+                both_spawned = threading.Barrier(2, timeout=5.0)
+                stop_event = threading.Event()
+                threads_before = threading.active_count()
+
+                def fake_popen(*_args, **_kwargs) -> _BlockingPopen:
+                    proc = _BlockingPopen()
+                    with spawned_lock:
+                        spawned_procs.append(proc)
+                        count = len(spawned_procs)
+                    both_spawned.wait()
+                    if count == 2:
+                        stop_event.set()
+                    return proc
+
+                cfg = worker.WorkerConfig(
+                    workspace_root=str(ws),
+                    lane="fast",
+                    concurrency=2,
+                    poll_interval=0.05,
+                    heartbeat_interval=0.05,
+                    exit_grace=0.1,
+                    timeout=30,
+                    once=False,
+                )
+                r_cfg = router.RouterConfig(enabled=True, llm_fallback=False)
+
+                with (
+                    patch("worker.subprocess.Popen", side_effect=fake_popen),
+                    patch("worker.terminate_process_tree", side_effect=lambda p, **_: p.terminate()),
+                ):
+                    rc = worker.run_worker_loop(
+                        cfg, r_cfg, "agy.exe", stop_event=stop_event, base_worker_id="sdw"
+                    )
+
+                self.assertEqual(rc, 0)
+                self.assertEqual(len(spawned_procs), 2)
+                for proc in spawned_procs:
+                    self.assertTrue(proc.terminated)
+
+                for tid in (t1, t2):
+                    row = queue_db.get_task(tid)
+                    assert row is not None
+                    self.assertEqual(row["status"], "pending")
+                    self.assertIsNone(row["worker_id"])
+
+                self.assertEqual(threading.active_count(), threads_before)
             finally:
                 if prev_db is None:
                     os.environ.pop("QUEUE_DB_PATH", None)

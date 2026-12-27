@@ -31,7 +31,7 @@ jobs:
           pip install -r requirements.txt
 
       - name: Syntax check
-        run: python -m py_compile mcp_gateway.py queue_db.py guardrails.py router.py worker.py discord_bot.py
+        run: python -m py_compile mcp_gateway.py queue_db.py guardrails.py router.py worker.py discord_bot.py scripts/benchmark.py scripts/ctl.py
 
       - name: Run offline unit tests
         run: python -m unittest discover -s tests -v

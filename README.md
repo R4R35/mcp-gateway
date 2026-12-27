@@ -1,21 +1,31 @@
 # mcp-gateway
 
 [![CI](https://github.com/R4R35/mcp-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/R4R35/mcp-gateway/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 A lightweight local **Model Context Protocol (MCP)** task queue server and optional **Discord bot** frontend paired with a headless worker powered by SQLite (WAL mode) and the Antigravity CLI (`agy`).
 
 Enqueue prompts from any MCP-compatible client or from Discord, execute them asynchronously through `agy` in the background, and retrieve results directly from the queue database.
 
+## Demo
+
+<!-- TODO(v1.0): record assets/demo.gif (~10-15s) and uncomment: ![mcp-gateway demo](assets/demo.gif) -->
+
 ## Architecture
 
-```text
-MCP Client  ──► mcp_gateway.py (MCP Server) ──┐
-                                              ▼
-                                       queue.db (SQLite WAL)
-                                              ▲
-Discord User ──► discord_bot.py (Bot Client) ─┤
-                                              │
-                                        worker.py (Poller) ──► agy CLI (--no-server --output-format json)
+```mermaid
+flowchart LR
+    MCP["MCP Client"] --> GW["mcp_gateway.py (MCP Server)"]
+    DC["Discord User"] --> BOT["discord_bot.py (Bot Client)"]
+    GW --> DB[("queue.db (SQLite WAL: tasks, channels, approvals)")]
+    BOT --> DB
+    DB --> GRD["guardrails.py (BoundDir, redaction, allow/ask/block, context_hash)"]
+    GRD --> RTR["router.py (0-token EN/RO tiers & lane inference)"]
+    RTR --> WF["worker.py (--lane fast)"]
+    RTR --> WH["worker.py (--lane heavy)"]
+    WF --> AGY["agy CLI (--no-server --output-format json)"]
+    WH --> AGY
+    CTL["scripts/ctl.py (read-only status)"] -.-> DB
 ```
 
 ## Features
@@ -242,6 +252,48 @@ Preview routing decisions locally at zero token cost:
 .venv/bin/python worker.py --once
 ```
 
+### Mac / Linux & Windows Unattended Launcher (`scripts/start.ps1`)
+
+For unattended Windows runs, `scripts/start.ps1` runs preflight config/security checks (`discord_bot.py --check-config` and `worker.py --check-security`) and opens three panes in Windows Terminal (`wt.exe`, falling back to three separate PowerShell windows):
+
+- `mcp-worker-fast` (`--lane fast --recover-stale-after 60`)
+- `mcp-worker-heavy` (`--lane heavy --recover-stale-after 60`)
+- `mcp-discord-bot`
+
+Each role auto-restarts on unexpected crash exit codes and stops cleanly on exit code `0`, `130`, `Ctrl+C`, or `-NoRestart`.
+
+```powershell
+# Launch all three roles (default: auto-restart enabled)
+.\scripts\start.ps1
+
+# Launch a single role without auto-restart
+.\scripts\start.ps1 -Role fast -FastConcurrency 2 -RecoverStaleAfter 60 -NoRestart
+
+# Optional: create a Desktop shortcut (mcp-gateway.lnk) pointing to scripts/start.ps1
+.\scripts\install_shortcut.ps1
+```
+
+> **Windows account note:** Running all three roles on your main Windows account requires `WORKER_REQUIRED_USER` to be **empty** in `.env`. For separate OS-user isolation (`agy-worker`), keep `WORKER_REQUIRED_USER=agy-worker` and launch the worker roles under that account via Task Scheduler or `runas`.
+>
+> **Unattended power settings:** When leaving the host unattended (e.g. controlling it from Discord mobile), set Windows **Power & battery → Sleep** to **Never** (plugged in) and **Closing the lid** to **Do nothing** so queued tasks and heartbeats do not stall. Also consider raising `APPROVAL_TTL_SECONDS` and `DISCORD_TASK_WAIT_TIMEOUT` to `1800`–`3600` in `.env` so human-in-the-loop approvals do not expire before you respond.
+
+### Read-Only Queue Status CLI (`scripts/ctl.py`)
+
+Inspect `queue.db` safely without creating or mutating it (`?mode=ro` SQLite URI, secrets redacted via `guardrails.redact_secrets()`, raw prompts never printed):
+
+```powershell
+# Single snapshot
+.\.venv\Scripts\python.exe scripts\ctl.py
+
+# Refresh every 5 seconds
+.\.venv\Scripts\python.exe scripts\ctl.py --watch 5 --limit 10
+```
+
+```bash
+# macOS / Linux
+.venv/bin/python scripts/ctl.py --watch 5 --limit 10
+```
+
 ### Configuration Reference
 
 All worker options can be passed as CLI flags or environment variables (in shell or `.env`):
@@ -260,7 +312,7 @@ All worker options can be passed as CLI flags or environment variables (in shell
 | `--strict-sandbox` / `--no-strict-sandbox` | `WORKSPACE_STRICT_SANDBOX` | on (`1`) | Fail closed if running as Admin/root, without `--sandbox`, with `--skip-permissions`, or if `WORKSPACE_ROOT` overlaps `mcp-gateway`/`.env`/`queue.db`. |
 | `--require-os-user` | `WORKER_REQUIRED_USER` | any | Refuse to start `worker.py` unless running as this OS account (e.g. `agy-worker`). |
 | `--check-security` | — | off | Print runtime sandbox checks (never prints secrets) and exit `0`/`1`. |
-| `--output-mode` | `OUTPUT_MODE` | `terse` | Default response verbosity (`terse` instructs `agy` to reply in max 5–6 lines and write details into `README.md` in `workdir`; `verbose` sends the raw prompt). |
+| `--output-mode` | `OUTPUT_MODE` | `terse` | Default response verbosity (`terse` instructs `agy` to reply in max 5–6 lines, write details into `README.md` for coding/project work, and never create/modify files for informational questions or web searches unless asked—including URLs inline; `verbose` sends the raw prompt). |
 | `--channel-memory-max-chars` | `CHANNEL_MEMORY_MAX_CHARS` | `2000` | Maximum characters of per-channel `[Memory]` injected into prompts and saved by `/compact`. |
 | `--skills-dir` | `SKILLS_DIR` | `<gateway_dir>/skills` | Directory containing safe Markdown skill files (`<name>.md`) loaded for configured channels (defaults to the `skills/` folder inside the `mcp-gateway` installation directory). |
 | `--guardrails` / `--no-guardrails` | `GUARDRAILS_PROMPT_CHECK` | on (`1`) | Enable layered prompt risk classification (`allow`, `ask` for risk 8–9/10 requiring Discord approval, `block` for risk 10/10). |
@@ -268,6 +320,10 @@ All worker options can be passed as CLI flags or environment variables (in shell
 | `--skip-permissions` | `AGY_SKIP_PERMISSIONS` | off (`1` enables) | Pass `--dangerously-skip-permissions` to `agy`. |
 | `--use-shared-server` | `AGY_USE_SHARED_SERVER` | off (`1` enables) | Attach to the shared `agy` server instead of passing `--no-server`. |
 | `--recover-running` | `WORKER_RECOVER_RUNNING` | off (`1` enables) | Reset any tasks stuck in `running` back to `pending` on startup. |
+| `--lane` | `WORKER_LANE` | `all` | Queue lane to consume (`all`, `fast` for `simple`/`medium`/compact, or `heavy` for `hard`/`orchestrator`). |
+| `--concurrency` | `WORKER_CONCURRENCY` | `1` | Maximum number of concurrent tasks executed in parallel by this worker process. |
+| `--heartbeat-interval` | `WORKER_HEARTBEAT_INTERVAL` | `15.0` | Seconds between task `heartbeat_at` updates while a task is running. |
+| `--recover-stale-after` | `WORKER_RECOVER_STALE_AFTER` | `0` | Atomically requeue stale `running` tasks (or finalize stale `cancelling` tasks) whose heartbeat is older than N seconds (`0` disables). |
 | `--smart-router` / `--no-smart-router` | `WORKER_SMART_ROUTER` | on (`1`) | Auto-select the cheapest capable model when no explicit model is specified. |
 | `--router-llm-fallback` | `ROUTER_LLM_FALLBACK` | off (`1` enables) | Allow an optional Stage-2 LLM tie-breaker when heuristic confidence is low. |
 | `--once` | — | off | Process at most one pending task and exit. |
@@ -307,6 +363,11 @@ Do **not** rely on regex prompt filtering alone — an LLM can bypass text block
 
    - For the strongest possible isolation on any OS, run `worker.py` + `agy` inside a container or VM with only `WORKSPACE_ROOT` mounted.
 
+> **Security Notes (Read Before Unattended Use):**
+> - **`AGY_MODE=auto` & `--skip-permissions`:** `AGY_MODE=auto` lets `agy` execute tool actions automatically inside its allowed scope, and `--skip-permissions` (`--dangerously-skip-permissions`) disables interactive confirmations (rejected automatically when `WORKSPACE_STRICT_SANDBOX=1`). Never enable `--skip-permissions` on an unrestricted host or without OS-level isolation.
+> - **Main account vs. `agy-worker` isolation:** Running `scripts/start.ps1` under your main Windows account is convenient but grants `agy` (minus `--sandbox` restrictions) the same OS permissions as your account. For sensitive machines, run the worker under the dedicated non-admin `agy-worker` user created by `scripts/setup_sandbox_user.ps1`.
+> - **Concurrent `heavy` edit caution:** Keep `-HeavyConcurrency 1` (the default) when working on a single repository. Running two `heavy` tasks that edit the same repo simultaneously can cause conflicting writes or corrupted git working state.
+
 ## Troubleshooting
 
 - **Slash commands don't appear in Discord**: Make sure you invited the bot with **both** `bot` and `applications.commands` scopes, set `DISCORD_GUILD_ID` to your Server ID for instant sync, restart `discord_bot.py`, and press `Ctrl+R` in Discord.
@@ -318,28 +379,78 @@ Do **not** rely on regex prompt filtering alone — an LLM can bypass text block
 
 | Tool | Parameters | Description |
 | :--- | :--- | :--- |
-| `enqueue_task` | `prompt: str`, `workdir: str = ""`, `model: str = ""`, `effort: str = ""`, `conversation_id: str = ""`, `output_mode: str = ""` | Adds a task to the queue with status `pending` (`source="mcp"`, optional `output_mode` `'terse'`/`'verbose'`) and returns `{"task_id", "status"}`. |
-| `get_task_status` | `task_id: int` | Returns the full task record (`id`, `prompt`, `workdir`, `status`, `result`, `error`, `model`, `effort`, `conversation_id`, `tokens_used`, `source`, timestamps) or an error if not found. |
-| `list_tasks` | `limit: int = 20`, `status: str = ""` | Lists the most recent tasks, optionally filtered by status. |
-| `cancel_task` | `task_id: int` | Cancels a task that is still in `pending` status. |
+| `enqueue_task` | `prompt: str`, `workdir: str = ""`, `model: str = ""`, `effort: str = ""`, `conversation_id: str = ""`, `output_mode: str = ""`, `lane: str = ""` | Adds a task to the queue with status `pending` (`source="mcp"`, optional `output_mode` `'terse'`/`'verbose'`, optional `lane` `'fast'`/`'heavy'` auto-inferred if blank) and returns `{"task_id", "status", "lane"}`. |
+| `get_task_status` | `task_id: int` | Returns the full task record (`id`, `prompt`, `workdir`, `status`, `result`, `error`, `model`, `effort`, `conversation_id`, `tokens_used`, `source`, `lane`, `worker_id`, `heartbeat_at`, timestamps) or an error if not found (excludes private `compact` tasks). |
+| `list_tasks` | `limit: int = 20`, `status: str = ""`, `lane: str = ""` | Lists the most recent tasks, optionally filtered by status and/or lane (`all`, `fast`, `heavy`; excludes private `compact` tasks). |
+| `cancel_task` | `task_id: int` | Cancels `pending` or `awaiting_approval` tasks (denying pending approvals atomically), or marks `running` tasks as `cancelling` so the owning worker terminates `agy`. |
 | `claim_next_task` | — | Atomically claims the oldest `pending` task and marks it `running` (or returns `{"status": "empty"}`). |
 | `finish_task` | `task_id: int`, `status: str`, `result: str = ""`, `error: str = ""` | Marks a task as `done` or `failed` and stores its `result` or `error`. |
 
 ## Benchmarks (Offline Simulation)
 
-> **Transparency note:** The numbers below come from a **100% offline, deterministic simulation** (`scripts/benchmark.py`) run against a temporary SQLite database with synthetic assistant responses — **not** live LLM API calls or real billing logs.
-> - Token counts are approximated at `~4 chars/token` (no external tokenizer dependency).
-> - Cost-weighted figures use illustrative relative tier multipliers (`simple=1x`, `medium=3x`, `hard=8x`, `orchestrator=12x`), not official provider pricing.
-> - Real-world savings vary with actual prompt/response sizes, compaction cadence, and provider pricing.
-> - The benchmark exercises the **real production code paths** (`router.route_task`, `worker.build_channel_context_prompt`, `worker.apply_output_mode`, `discord_bot.build_compact_prompt`, and `queue_db` compaction) and never touches your real `queue.db` or `.env`.
+> **Methodology, Assumptions & Limitations (Read First):**
+> - **100% offline, deterministic simulation:** Every number below comes from `scripts/benchmark.py` running against an isolated temporary SQLite database — **not** live LLM API calls or real billing logs. It never touches your real `queue.db` or `.env`.
+> - **Real production code paths:** Exercises `router.route_task`, `worker.build_channel_context_prompt`, `worker.apply_output_mode`, `discord_bot.build_compact_prompt`, and `queue_db` WAL compaction.
+> - **Model assumptions:**
+>   - Token approximation: `~4 chars/token` (stdlib-only, no external tokenizer dependency).
+>   - Synthetic response lengths: `1,800 chars` (`verbose` baseline) vs. `420 chars` (`terse` mode).
+>   - Illustrative relative tier cost multipliers (not official provider pricing): `simple = 1x`, `medium = 3x`, `hard = 8x`, `orchestrator = 12x`.
+>   - Realistic daily dev mix projection (per 100 tasks): `50% simple / 30% medium / 15% hard / 5% orchestrator`.
+> - **Explicit limitations:**
+>   - **Recall check caveat:** Benchmark 4 uses a deterministic pin-facts summary generator to verify `queue_db` versioning (`memory_version`), `build_compact_prompt`, and `CHANNEL_MEMORY_MAX_CHARS` truncation — it validates **pipeline integrity**, **not** live LLM summarization quality.
+>   - **Always-Medium caveat:** On the heavy balanced 24-prompt suite, routed weighted cost is higher than Always-Medium (`-150.3%` savings) because `hard` and `orchestrator` tasks are intentionally routed to `8x`/`12x` models rather than undershooting them on a `3x` model.
+>   - Real-world savings depend on actual prompt/response sizes, compaction cadence, and provider pricing.
 
 Default run (`--turns 20 --compact-every 5 --memory-max-chars 2000`):
 
-| Benchmark | Baseline | With `mcp-gateway` | Estimated Savings / Notes |
+### 1. Compactor (v0.6 Rolling Memory vs. Full History Replay)
+
+| Metric | Value | Notes |
+| :--- | :--- | :--- |
+| Workload | `20` turns, compact every `5` | `3` `/compact` runs, `2,000`-char memory cap |
+| Baseline input tokens | `89,636` | Full raw history replayed every turn |
+| Compacted turn input tokens | `4,265` | Per-turn prompt + bounded `[Memory]` & `[Skills]` |
+| Compaction overhead tokens | `2,495` | `2,070` input + `425` output across `3` runs |
+| Compacted total tokens | `6,760` | Turn inputs + compaction overhead combined |
+| **Net tokens saved** | **`82,876` (`92.5%` / `92.46%`)** | After paying all `/compact` overhead |
+| Peak turn input tokens | `8,949 → 263` | **`-97.1%`** (`-97.06%`) peak reduction |
+| Breakeven turn | `Turn 5` | First turn where cumulative compacted < baseline |
+| Character compression | `37,612 → 592 chars` | **`63.53x`** raw history compression |
+
+### 2. Smart Model Router (v0.3 Heuristic, 0 Routing Tokens)
+
+- **Suite:** `24` bilingual (EN/RO) prompts — **Accuracy:** **`24/24` (`100.0%`)**, misclassifications: `0`
+- **Overhead:** **`0` routing tokens spent** — **Latency:** `~1.4 ms` total (`~0.06 ms/prompt`) *(measured: `1.373–1.377 ms` / `0.0572–0.0574 ms/prompt`)*
+- **Tier distribution:** `simple: 8`, `medium: 6`, `hard: 6`, `orchestrator: 4` (raw workload: `8,642` tokens)
+
+| Comparison | Routed Weighted Tokens | Baseline Weighted Tokens | Estimated Savings |
 | :--- | :--- | :--- | :--- |
-| **Compactor (v0.6)** — Rolling memory vs. full history replay | 89,636 input tokens (peak 8,949/turn) | 6,734 total tokens (4,239 turn + 2,495 `/compact` overhead across 3 runs; peak 262/turn) | **92.5% net tokens saved** (breakeven at turn 5; 63.5x char compression) |
-| **Smart Router (v0.3)** — 24-prompt EN/RO suite (`0` routing tokens, ~2.3 ms total) | Always-Hard (`8x`) / Always-Orchestrator (`12x`) | 23/24 (95.8%) tier accuracy (`simple=7, medium=7, hard=6, orchestrator=4`) | **5.8% / 37.2%** weighted savings on heavy balanced suite; **32.3% / 54.9%** on a realistic dev mix (`50% simple / 30% medium / 15% hard / 5% orchestrator`) |
-| **Combined Stack** — Compactor + Router + `terse` mode vs. Always-Hard full history | 98,636 raw tokens / 789,088 weighted | 9,868 raw tokens / 43,336 weighted (incl. 3 `/compact` runs on `simple` tier) | **90.0% raw tokens saved** / **94.5% cost-weighted savings** |
+| Balanced 24-prompt suite vs. **Always-Medium (`3x`)** | `64,884.0` | `25,926.0` | **`-150.3%`** (`-150.27%`) — *intentional upgrade for `hard`/`orchestrator` prompts* |
+| Balanced 24-prompt suite vs. **Always-Hard (`8x`)** | `64,884.0` | `69,136.0` | **`+6.2%`** (`6.15%`) saved |
+| Balanced 24-prompt suite vs. **Always-Orchestrator (`12x`)** | `64,884.0` | `103,704.0` | **`+37.4%`** (`37.43%`) saved |
+| Realistic dev mix (`50/30/15/5`, per 100 tasks) vs. **Always-Hard (`8x`)** | `138,386.2` | `207,890.0` | **`+33.4%`** (`33.43%`) saved |
+| Realistic dev mix (`50/30/15/5`, per 100 tasks) vs. **Always-Orchestrator (`12x`)** | `138,386.2` | `311,835.0` | **`+55.6%`** (`55.62%`) saved |
+
+### 3. Combined Stack (Compactor + Smart Router + `terse` Mode vs. Unoptimized Always-Hard)
+
+- **Workload:** `20` interleaved turns (`simple: 6`, `medium: 5`, `hard: 5`, `orchestrator: 4`), including `3` `/compact` runs executed on the `simple` tier (`2,495` raw & weighted tokens included in the totals below).
+
+| Metric | Unoptimized Baseline | Full `mcp-gateway` Stack | Estimated Savings |
+| :--- | :--- | :--- | :--- |
+| **Raw tokens** | `98,636` | `11,002` | **`87,634` saved (`88.8%` / `88.85%`)** |
+| **Cost-weighted tokens** | `789,088.0` | `49,534.0` | **`739,554.0` saved (`93.7%` / `93.72%`)** |
+
+### 4. Multi-Compaction Pipeline Recall Check (3 Sequential Passes)
+
+`8` seeded concrete facts (file paths, env constraints, architectural decisions, and error codes) interleaved with routine filler tasks across `3` sequential `/compact` passes.
+
+| Pass | `memory_version` | Memory Size | Facts Retained | Missing Facts |
+| :--- | :--- | :--- | :--- | :--- |
+| Pass 1 | `1` | `375 / 2,000 chars` | `8/8` (`100.0%`) | `none` |
+| Pass 2 | `2` | `375 / 2,000 chars` | `8/8` (`100.0%`) | `none` |
+| Pass 3 | `3` | `376 / 2,000 chars` | `8/8` (`100.0%`) | `none` |
+
+*Note: This check validates deterministic pipeline preservation (`memory_version` revisioning, `build_compact_prompt` assembly, and `CHANNEL_MEMORY_MAX_CHARS` truncation) — it does **not** measure live LLM summarization recall.*
 
 Reproduce locally (or pass `--json` for machine-readable output):
 
@@ -378,14 +489,25 @@ All tests use Python's stdlib `unittest` with temporary SQLite databases and moc
 - `worker.py` — Background worker that polls `queue.db`, routes tasks, and executes them via `agy`.
 - `discord_bot.py` — Optional Discord bot frontend for submitting and tracking tasks remotely (including `/channel setup`, `/channel info`, and `/compact`).
 - `skills/` — Safe Markdown skill files injected into configured channels (includes `skills/concise.md`).
-- `scripts/benchmark.py` — Offline benchmark measuring compactor, smart router, and combined token savings (`python scripts/benchmark.py`).
+- `scripts/benchmark.py` — Offline benchmark measuring compactor, smart router, combined token savings, and 3-pass recall (`python scripts/benchmark.py`).
+- `scripts/ctl.py` — Read-only queue status viewer (`--watch`, `--limit`, `--db`).
+- `scripts/start.ps1` — Unattended Windows launcher (`wt.exe` 3-pane layout with auto-restart loops and preflight checks).
+- `scripts/install_shortcut.ps1` — Idempotent Desktop shortcut creator (`mcp-gateway.lnk`).
+- `scripts/setup_sandbox_user.ps1` — Windows helper creating a dedicated non-admin `agy-worker` account.
 - `tests/` — Offline `unittest` test suite covering all modules.
 - `AGENTS.md` — TDD workflow, sandbox, security, and contribution rules for AI agents.
+- `LICENSE` — MIT License.
 - `.env.example` — Template for environment configuration.
 - `requirements.txt` — Python dependencies (`mcp[cli]>=1.0.0`, `discord.py>=2.4.0`, `python-dotenv>=1.0.0`).
 
 ## Roadmap
 
-- ~~Automatic smart model/orchestrator router (`model="auto"`) based on task difficulty to optimize token usage.~~ *(Done in v0.3!)*
-- Optional multi-worker / bounded concurrency support.
-- Add an open-source license file (e.g. MIT).
+- [x] **v0.3** — Automatic smart model/orchestrator router (`model="auto"`, 0-token EN/RO heuristics).
+- [x] **v0.4** — Defense-in-depth `WORKSPACE_ROOT` sandbox, `BoundDir`, secret redaction, and `agy-worker` helper.
+- [x] **v0.5** — `terse`/`verbose` output modes, `/project create`, and safe Discord inbox attachments.
+- [x] **v0.6** — Per-channel Markdown skills, rolling memory summaries, and `/compact`.
+- [x] **v0.7** — Human-in-the-loop Discord `✅`/`❌` approvals for risk 8–9/10 actions (fail-closed TTLs).
+- [x] **v0.8** — Bounded multi-worker concurrency with `fast`/`heavy` lanes, heartbeats, worker fencing, `context_hash` approval binding, and MCP `cancel_task` parity.
+- [x] **v1.0** — MIT License, 24/24 router benchmark + 3-pass recall check, `scripts/start.ps1` unattended launcher, `scripts/install_shortcut.ps1`, and `scripts/ctl.py` read-only status CLI.
+- [ ] Record `assets/demo.gif` (~10–15s walkthrough) and enable it under **Demo**.
+- [ ] *(Optional v1.1)* System tray controller / web status dashboard.

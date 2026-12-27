@@ -3,6 +3,7 @@ from pathlib import Path
 from mcp.server.mcpserver import MCPServer
 import guardrails
 import queue_db
+import router
 
 mcp = MCPServer("mcp-gateway")
 _initialized_db_path: Path | None = None
@@ -24,16 +25,22 @@ def enqueue_task(
     effort: str = "",
     conversation_id: str = "",
     output_mode: str = "",
+    lane: str = "",
 ) -> dict:
     """Enqueue a new task into the queue.
 
     `model` accepts 'auto' (Smart Router), short aliases (hydrogen, helium, carbon,
     neon, orchestrator, sonnet, opus), or any full `agy` model ID.
     `output_mode` accepts 'terse' (default on worker), 'verbose', or '' (worker default).
+    `lane` accepts 'fast', 'heavy', or '' (auto-inferred from router tier).
     """
     normalized_output_mode = output_mode.strip().lower() or None
     if normalized_output_mode is not None and normalized_output_mode not in ("terse", "verbose"):
         return {"error": "output_mode must be 'terse' or 'verbose'"}
+
+    normalized_lane = lane.strip().lower() or None
+    if normalized_lane is not None and normalized_lane not in queue_db.VALID_LANES:
+        return {"error": "lane must be 'fast' or 'heavy'"}
 
     guardrail_cfg = guardrails.GuardrailConfig.from_env()
     verdict = guardrails.check_prompt_guardrails(
@@ -51,6 +58,13 @@ def enqueue_task(
     if wd_err:
         return {"error": wd_err, "blocked": True}
 
+    resolved_lane = normalized_lane or router.infer_task_lane(
+        prompt,
+        workdir=resolved_workdir,
+        requested_model=model.strip() or None,
+        source="mcp",
+    )
+
     _ensure_db()
     task_id = queue_db.enqueue(
         prompt=prompt,
@@ -60,8 +74,9 @@ def enqueue_task(
         conversation_id=conversation_id.strip() or None,
         source="mcp",
         output_mode=normalized_output_mode,
+        lane=resolved_lane,
     )
-    return {"task_id": task_id, "status": "pending"}
+    return {"task_id": task_id, "status": "pending", "lane": resolved_lane}
 
 
 @mcp.tool()
@@ -77,17 +92,28 @@ def get_task_status(task_id: int) -> dict:
 
 
 @mcp.tool()
-def list_tasks(limit: int = 20, status: str = "") -> list[dict]:
-    """List the most recent tasks (optionally filtered by status)."""
+def list_tasks(limit: int = 20, status: str = "", lane: str = "") -> list[dict]:
+    """List the most recent tasks (optionally filtered by status and/or lane)."""
     _ensure_db()
     st = status.strip() or None
-    return queue_db.list_tasks(limit=limit, status=st, exclude_sources=("compact",))
+    raw_lane = lane.strip().lower()
+    if raw_lane and raw_lane not in queue_db.VALID_WORKER_LANES:
+        return []
+    return queue_db.list_tasks(
+        limit=limit,
+        status=st,
+        exclude_sources=("compact",),
+        lane=raw_lane or None,
+    )
 
 
 @mcp.tool()
 def cancel_task(task_id: int) -> dict:
-    """Cancel a 'pending' task or request cancellation of a 'running' task."""
+    """Cancel a 'pending'/'awaiting_approval' task or request cancellation of a 'running' task."""
     _ensure_db()
+    existing = queue_db.get_task(task_id)
+    if not existing or existing.get("source") == "compact":
+        return {"task_id": task_id, "cancelled": False}
     ok = queue_db.cancel_task(task_id)
     return {"task_id": task_id, "cancelled": ok}
 

@@ -134,6 +134,37 @@ SIMPLE_PATTERNS: tuple[re.Pattern[str], ...] = (
         r"\b(intr-o propozitie|într-o propoziție|pe scurt|pe rapid|ce este\b|ce inseamna|ce înseamnă|defineste|definește|traduce|tradu\b|raspunde cu|răspunde cu)\b",
         re.I,
     ),
+    re.compile(
+        r"\b(search (?:the )?(?:web|online|google|internet)|"
+        r"check (?:https?://)?[\w.-]+\.(?:org|com|net|io|dev|ro|edu|gov)|"
+        r"find (?:me )?(?:the )?(?:link|url|docs|documentation|price|news|latest)|"
+        r"give me (?:the )?(?:link|url)|latest news\b|"
+        r"who (?:is|was)\b|when (?:is|was|did)\b|where (?:is|can i find)\b|"
+        r"caut[aă] pe (?:net|web|google|internet)|"
+        r"g[aă]se[sș]te(?:-mi)? (?:link|url|pre[tț]|[sș]tiri|documenta[tț]i)|"
+        r"d[aă]-?mi (?:un |ni[sș]te )?(?:link|url)|"
+        r"care este\b|care sunt\b|unde g[aă]sesc\b|c[aâ]t cost[aă]\b|ultimele [sș]tiri\b)",
+        re.I,
+    ),
+)
+
+_FILE_EXT_RE = re.compile(
+    r"\b[\w-]+\.(?:py|pyi|ts|tsx|js|jsx|mjs|cjs|go|rs|java|kt|cs|cpp|cc|c|h|hpp|"
+    r"rb|php|sh|ps1|bat|cmd|sql|json|ya?ml|toml|ini|cfg|env|md|txt|html|css|scss|"
+    r"xml|csv|lock)\b",
+    re.I,
+)
+_WORKDIR_CODE_SIGNAL_RE = re.compile(
+    r"\b(edit|modify|update|change|patch|fix|refactor|rename|delete|remove|create|write|"
+    r"add|implement|build|run|execute|test|lint|compile|commit|diff|inspect|open|"
+    r"debug|migrate|scaffold|install|dockerfile|makefile|readme|"
+    r"file|files|folder|directory|repo|repository|codebase|module|script|function|class|"
+    r"tests?|endpoint|migration|schema|branch|pr|pull request|"
+    r"editeaz[aă]|modific[aă]|actualizeaz[aă]|schimb[aă]|repar[aă]|refactoreaz[aă]|"
+    r"redenume[sș]te|[sș]terge|creeaz[aă]|scrie|adaug[aă]|implementeaz[aă]|construie[sș]te|"
+    r"ruleaz[aă]|testeaz[aă]|instaleaz[aă]|f[aă][- ]?mi|"
+    r"fi[sș]ier(?:e|ul)?|cod(?:ul)?|proiect(?:ul)?|func[tț]i[ae]|clas[aă]|modul(?:ul)?|teste(?:le)?)\b",
+    re.I,
 )
 
 _TRACEBACK_RE = re.compile(r"\b(traceback|exception|error:|errno|fatal:|panic:)\b", re.I)
@@ -142,6 +173,15 @@ _HARD_ACTION_RE = re.compile(
     r"traceback|stack ?trace|segfault|crash(?:es|ing)?|root cause|cauza r[aă]d[aă]cin[aă]|"
     r"prove|demonstrat(?:e|ie)|exploit|implement|solve|design|build|scrie|creeaz[aă]|"
     r"f[aă][- ]?mi|make me|train|antreneaz[aă]|construie[sș]te|genereaz[aă])\b",
+    re.I,
+)
+_MED_ACTION_RE = re.compile(
+    r"\b(write|create|build|make me|code me|implement|develop|train|fix|debug|review|"
+    r"compare|step[- ]?by[- ]?step|detailed|add|update|modify|refactor|optimize|migrate|"
+    r"deploy|containerize|scrie|creeaz[aă]|adaug[aă]|modific[aă]|actualizeaz[aă]|repar[aă]|"
+    r"compar[aă]|pas cu pas|explic[aă] detaliat|f[aă][- ]?mi|f[aă]\s+(?:un|o)|"
+    r"construie[sș]te|implementeaz[aă]|dezvolt[aă]|genereaz[aă]|antreneaz[aă]|"
+    r"ajut[aă]-?m[aă])\b",
     re.I,
 )
 
@@ -240,6 +280,10 @@ def classify_heuristic(prompt: str, workdir: str | None = None) -> tuple[str, st
     line_count = text.count("\n") + 1 if text else 0
     has_code_fence = "```" in text
     has_workdir = bool((workdir or "").strip())
+    has_file_ref = bool(_FILE_EXT_RE.search(text))
+    has_workdir_code_signal = has_workdir and (
+        has_file_ref or bool(_WORKDIR_CODE_SIGNAL_RE.search(text))
+    )
     lower = text.lower()
 
     orch_hits = _count_hits(ORCHESTRATOR_PATTERNS, text)
@@ -255,8 +299,9 @@ def classify_heuristic(prompt: str, workdir: str | None = None) -> tuple[str, st
     if (
         simple_hits >= 1
         and char_len < 220
-        and med_hits == 0
         and not has_code_fence
+        and not (has_workdir and has_file_ref)
+        and (med_hits == 0 or (char_len < 160 and not _MED_ACTION_RE.search(text)))
         and (orch_hits == 0 or (char_len < 160 and not _ORCH_ACTION_RE.search(text)))
         and (hard_hits == 0 or (char_len < 160 and not _HARD_ACTION_RE.search(text)))
     ):
@@ -278,15 +323,15 @@ def classify_heuristic(prompt: str, workdir: str | None = None) -> tuple[str, st
         return "hard", conf, detail
 
     # Standard coding, scripts, tests, reviews, longer prompts -> medium (Carbon).
-    if med_hits >= 1 or has_code_fence or has_workdir or char_len >= 260 or line_count >= 8:
+    if med_hits >= 1 or has_code_fence or has_workdir_code_signal or char_len >= 260 or line_count >= 8:
         conf = "high" if (med_hits >= 2 or has_code_fence) else "medium"
         reasons: list[str] = []
         if med_hits >= 1:
             reasons.append("coding/task")
         if has_code_fence:
             reasons.append("code block")
-        if has_workdir:
-            reasons.append("workdir")
+        if has_workdir_code_signal:
+            reasons.append("workdir+code")
         if not reasons:
             reasons.append(f"long prompt ({char_len} chars)")
         return "medium", conf, ", ".join(reasons)
@@ -384,6 +429,28 @@ def classify_with_llm(
         return None
     reason = str(inner.get("reason") or "llm classification").strip()[:80]
     return tier, reason
+
+
+def infer_task_lane(
+    prompt: str,
+    *,
+    workdir: str | None = None,
+    requested_model: str | None = None,
+    source: str | None = None,
+) -> str:
+    """Classify a task into 'fast' or 'heavy' lane with zero token cost."""
+    if (source or "").strip().lower() == "compact":
+        return "fast"
+
+    req_model, _ = resolve_model_alias(requested_model)
+    if req_model and req_model != "auto":
+        lowered = req_model.lower()
+        if any(tok in lowered for tok in ("orchestrator", "neon", "opus")):
+            return "heavy"
+        return "fast"
+
+    tier, _, _ = classify_heuristic(prompt, workdir=workdir)
+    return "heavy" if tier in ("hard", "orchestrator") else "fast"
 
 
 def route_task(

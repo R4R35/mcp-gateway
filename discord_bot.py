@@ -822,6 +822,12 @@ class GatewayBot(discord.Client):
                 effective_prompt = append_attachments_to_prompt(prompt, rel_paths)
 
             output_mode = "verbose" if verbose else "terse"
+            inferred_lane = router.infer_task_lane(
+                effective_prompt,
+                workdir=resolved_workdir,
+                requested_model=(model or "").strip() or None,
+                source="discord",
+            )
             task_id = await asyncio.to_thread(
                 queue_db.enqueue,
                 effective_prompt,
@@ -832,6 +838,7 @@ class GatewayBot(discord.Client):
                 source="discord",
                 output_mode=output_mode,
                 channel_id=str(channel_cfg["channel_id"]) if channel_cfg else None,
+                lane=inferred_lane,
             )
             log(
                 f"enqueued task #{task_id} via /ask by user={interaction.user.id} "
@@ -1251,6 +1258,7 @@ class GatewayBot(discord.Client):
                 channel_id=cid,
                 base_memory_version=int(cfg.get("memory_version") or 0),
                 compact_upto_task_id=compact_upto_id,
+                lane="fast",
             )
             log(
                 f"enqueued compact task #{task_id} for channel={cid} "
@@ -1352,6 +1360,11 @@ class GatewayBot(discord.Client):
                 return
             effective_prompt = append_attachments_to_prompt(effective_prompt, rel_paths)
 
+        inferred_lane = router.infer_task_lane(
+            effective_prompt,
+            workdir=resolved_workdir,
+            source="discord",
+        )
         task_id = await asyncio.to_thread(
             queue_db.enqueue,
             effective_prompt,
@@ -1359,6 +1372,7 @@ class GatewayBot(discord.Client):
             conversation_id=follow_up_conv_id,
             source="discord",
             channel_id=str(channel_cfg["channel_id"]) if channel_cfg else None,
+            lane=inferred_lane,
         )
         log(
             f"enqueued task #{task_id} via on_message "
@@ -1516,6 +1530,7 @@ class GatewayBot(discord.Client):
                 channel_id=orig.get("channel_id"),
                 base_memory_version=orig.get("base_memory_version"),
                 compact_upto_task_id=orig.get("compact_upto_task_id"),
+                lane=orig.get("lane"),
             )
             log(
                 f"retried task #{task_id} -> #{new_task_id} via reaction "

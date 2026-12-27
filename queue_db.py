@@ -1,3 +1,4 @@
+import hashlib
 import os
 import sqlite3
 from collections.abc import Iterator
@@ -19,7 +20,6 @@ def reload_db_path() -> Path:
 def get_conn(*, isolation_level: str | None = "") -> sqlite3.Connection:
     conn = sqlite3.connect(DB_PATH, timeout=10.0, isolation_level=isolation_level)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute("PRAGMA busy_timeout=10000;")
     conn.execute("PRAGMA foreign_keys=ON;")
     return conn
@@ -46,6 +46,39 @@ def _transaction(*, immediate: bool = False) -> Iterator[sqlite3.Connection]:
 DEFAULT_CHANNEL_MEMORY_MAX_CHARS = 2000
 DEFAULT_APPROVAL_TTL_SECONDS = 600
 QUEUE_PROTOCOL_VERSION = 6
+VALID_LANES: tuple[str, ...] = ("fast", "heavy")
+VALID_WORKER_LANES: tuple[str, ...] = ("all", "fast", "heavy")
+
+
+def compute_context_hash(text: str) -> str:
+    """Return a stable SHA-256 hex digest for approval context binding."""
+    return hashlib.sha256((text or "").encode("utf-8", errors="replace")).hexdigest()
+
+
+def lane_for_tier(tier: str | None) -> str:
+    return "heavy" if (tier or "").strip().lower() in ("hard", "orchestrator") else "fast"
+
+
+def _normalize_task_lane(lane: str | None) -> str | None:
+    if lane is None:
+        return None
+    cleaned = lane.strip().lower()
+    if not cleaned:
+        return None
+    if cleaned not in VALID_LANES:
+        raise ValueError(f"Invalid lane {lane!r}. Expected 'fast' or 'heavy'.")
+    return cleaned
+
+
+def _normalize_worker_lane(lane: str | None) -> str | None:
+    if lane is None:
+        return None
+    cleaned = lane.strip().lower()
+    if not cleaned or cleaned == "all":
+        return None
+    if cleaned not in VALID_LANES:
+        raise ValueError(f"Invalid worker lane {lane!r}. Expected 'all', 'fast', or 'heavy'.")
+    return cleaned
 
 OPTIONAL_COLUMNS: tuple[tuple[str, str], ...] = (
     ("model", "TEXT"),
@@ -60,6 +93,13 @@ OPTIONAL_COLUMNS: tuple[tuple[str, str], ...] = (
     ("worker_version", "INTEGER"),
     ("base_memory_version", "INTEGER"),
     ("compact_upto_task_id", "INTEGER"),
+    ("lane", "TEXT"),
+    ("worker_id", "TEXT"),
+    ("heartbeat_at", "TEXT"),
+)
+
+APPROVAL_OPTIONAL_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("context_hash", "TEXT"),
 )
 
 CHANNEL_OPTIONAL_COLUMNS: tuple[tuple[str, str], ...] = (
@@ -102,6 +142,8 @@ def truncate_memory(text: str | None, max_chars: int) -> str:
 
 
 def init_db() -> None:
+    with closing(get_conn()) as conn:
+        conn.execute("PRAGMA journal_mode=WAL;")
     with _transaction() as conn:
         conn.execute("""
             CREATE TABLE IF NOT EXISTS tasks (
@@ -124,7 +166,10 @@ def init_db() -> None:
                 channel_id TEXT,
                 worker_version INTEGER,
                 base_memory_version INTEGER,
-                compact_upto_task_id INTEGER
+                compact_upto_task_id INTEGER,
+                lane TEXT,
+                worker_id TEXT,
+                heartbeat_at TEXT
             )
         """)
         existing_cols = {
@@ -157,6 +202,9 @@ def init_db() -> None:
             "CREATE INDEX IF NOT EXISTS idx_tasks_channel_id ON tasks (channel_id, id DESC)"
         )
         conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_tasks_status_lane ON tasks (status, lane, id ASC)"
+        )
+        conn.execute(
             f"""
             CREATE TRIGGER IF NOT EXISTS trg_tasks_require_channel_worker
             BEFORE UPDATE OF status ON tasks
@@ -181,9 +229,16 @@ def init_db() -> None:
                 decided_by TEXT,
                 decided_at TEXT,
                 created_at TEXT NOT NULL,
+                context_hash TEXT,
                 FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
             )
         """)
+        existing_approval_cols = {
+            row["name"] for row in conn.execute("PRAGMA table_info(approvals)").fetchall()
+        }
+        for col_name, col_type in APPROVAL_OPTIONAL_COLUMNS:
+            if col_name not in existing_approval_cols:
+                conn.execute(f"ALTER TABLE approvals ADD COLUMN {col_name} {col_type}")
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_approvals_task_status "
             "ON approvals (task_id, status)"
@@ -229,16 +284,18 @@ def enqueue(
     channel_id: str | None = None,
     base_memory_version: int | None = None,
     compact_upto_task_id: int | None = None,
+    lane: str | None = None,
 ) -> int:
     now = _now()
     normalized_channel_id = (str(channel_id).strip() or None) if channel_id is not None else None
+    normalized_lane = _normalize_task_lane(lane)
     with _transaction() as conn:
         cur = conn.execute(
             "INSERT INTO tasks ("
             "prompt, workdir, status, created_at, updated_at, "
             "model, effort, conversation_id, source, output_mode, channel_id, "
-            "base_memory_version, compact_upto_task_id"
-            ") VALUES (?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "base_memory_version, compact_upto_task_id, lane"
+            ") VALUES (?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 prompt,
                 workdir,
@@ -252,44 +309,126 @@ def enqueue(
                 normalized_channel_id,
                 base_memory_version,
                 compact_upto_task_id,
+                normalized_lane,
             ),
         )
         return int(cur.lastrowid)
 
 
 def claim_next_task(
+    lane: str | None = None,
+    worker_id: str = "",
     *,
     include_channel_tasks: bool = True,
     worker_version: int = QUEUE_PROTOCOL_VERSION,
+    now: datetime | str | None = None,
 ) -> dict | None:
-    now = _now()
-    with _transaction() as conn:
-        if include_channel_tasks:
-            row = conn.execute(
-                "SELECT * FROM tasks WHERE status = 'pending' ORDER BY id ASC LIMIT 1"
-            ).fetchone()
-        else:
-            row = conn.execute(
-                "SELECT * FROM tasks "
-                "WHERE status = 'pending' "
-                "AND channel_id IS NULL "
-                "AND (source IS NULL OR source != 'compact') "
-                "ORDER BY id ASC LIMIT 1"
-            ).fetchone()
+    now_iso = _iso_now(now)
+    normalized_lane = _normalize_worker_lane(lane)
+    norm_worker_id = (worker_id or "").strip() or None
+    clauses = ["status = 'pending'"]
+    params: list[object] = []
+    if not include_channel_tasks:
+        clauses.append("channel_id IS NULL")
+        clauses.append("(source IS NULL OR source != 'compact')")
+    if normalized_lane == "fast":
+        clauses.append("(lane = 'fast' OR lane IS NULL)")
+    elif normalized_lane == "heavy":
+        clauses.append("lane = 'heavy'")
+    where_sql = " AND ".join(clauses)
+    with _transaction(immediate=True) as conn:
+        row = conn.execute(
+            f"SELECT * FROM tasks WHERE {where_sql} ORDER BY id ASC LIMIT 1",
+            params,
+        ).fetchone()
         if not row:
             return None
         cur = conn.execute(
-            "UPDATE tasks SET status = 'running', updated_at = ?, worker_version = ? "
+            "UPDATE tasks SET status = 'running', updated_at = ?, "
+            "worker_version = ?, worker_id = ?, heartbeat_at = ? "
             "WHERE id = ? AND status = 'pending'",
-            (now, int(worker_version), row["id"]),
+            (now_iso, int(worker_version), norm_worker_id, now_iso, row["id"]),
         )
         if cur.rowcount == 0:
             return None
         task = dict(row)
         task["status"] = "running"
-        task["updated_at"] = now
+        task["updated_at"] = now_iso
         task["worker_version"] = int(worker_version)
+        task["worker_id"] = norm_worker_id
+        task["heartbeat_at"] = now_iso
         return task
+
+
+def update_task_heartbeat(
+    task_id: int,
+    worker_id: str = "",
+    *,
+    now: datetime | str | None = None,
+) -> bool:
+    """Refresh heartbeat_at for a running task owned by worker_id."""
+    now_iso = _iso_now(now)
+    norm_worker_id = (worker_id or "").strip() or None
+    with _transaction(immediate=True) as conn:
+        if norm_worker_id is not None:
+            cur = conn.execute(
+                "UPDATE tasks SET heartbeat_at = ?, updated_at = ? "
+                "WHERE id = ? AND status IN ('running', 'cancelling') AND worker_id = ?",
+                (now_iso, now_iso, task_id, norm_worker_id),
+            )
+        else:
+            cur = conn.execute(
+                "UPDATE tasks SET heartbeat_at = ?, updated_at = ? "
+                "WHERE id = ? AND status IN ('running', 'cancelling')",
+                (now_iso, now_iso, task_id),
+            )
+        return cur.rowcount > 0
+
+
+def recover_stale_running_tasks(
+    stale_after_seconds: int,
+    *,
+    now: datetime | str | None = None,
+) -> dict[str, int]:
+    """Requeue stale 'running' tasks and finalize stale 'cancelling' tasks atomically."""
+    threshold = max(1, int(stale_after_seconds))
+    now_dt = _now_dt(now)
+    now_iso = now_dt.isoformat()
+    cutoff_dt = now_dt - timedelta(seconds=threshold)
+    requeued = 0
+    cancelled = 0
+
+    with _transaction(immediate=True) as conn:
+        rows = conn.execute(
+            "SELECT id, status, heartbeat_at, updated_at FROM tasks "
+            "WHERE status IN ('running', 'cancelling')"
+        ).fetchall()
+        for row in rows:
+            ts_raw = row["heartbeat_at"] or row["updated_at"]
+            if not ts_raw:
+                continue
+            if _parse_iso_utc(str(ts_raw)) > cutoff_dt:
+                continue
+            if row["status"] == "cancelling":
+                cur = conn.execute(
+                    "UPDATE tasks SET status = 'cancelled', worker_version = NULL, "
+                    "worker_id = NULL, heartbeat_at = NULL, "
+                    "error = COALESCE(error, 'Cancelled after worker heartbeat timeout.'), "
+                    "updated_at = ? WHERE id = ? AND status = 'cancelling'",
+                    (now_iso, row["id"]),
+                )
+                if cur.rowcount > 0:
+                    cancelled += 1
+            else:
+                cur = conn.execute(
+                    "UPDATE tasks SET status = 'pending', worker_version = NULL, "
+                    "worker_id = NULL, heartbeat_at = NULL, updated_at = ? "
+                    "WHERE id = ? AND status = 'running'",
+                    (now_iso, row["id"]),
+                )
+                if cur.rowcount > 0:
+                    requeued += 1
+    return {"requeued": requeued, "cancelled": cancelled}
 
 
 def update_task_routing(
@@ -385,17 +524,21 @@ def complete_task(
     route_reason: str | None = None,
     memory_max_chars: int | None = None,
     apply_channel_effects: bool = True,
+    worker_id: str | None = None,
 ) -> str | None:
-    """Atomically finalize a 'running' task, preserving any accepted cancellation."""
+    """Atomically finalize a 'running' task, preserving any accepted cancellation and fencing zombie workers."""
     now = _now()
-    with _transaction() as conn:
+    norm_wid = (worker_id or "").strip() or None
+    owner_clause = " AND worker_id = ?" if norm_wid is not None else ""
+    owner_params: tuple[object, ...] = (norm_wid,) if norm_wid is not None else ()
+    with _transaction(immediate=True) as conn:
         cur = conn.execute(
             "UPDATE tasks SET status = ?, result = ?, error = ?, updated_at = ?, "
             "conversation_id = COALESCE(?, conversation_id), "
             "tokens_used = COALESCE(?, tokens_used), "
             "routed_model = COALESCE(?, routed_model), "
             "route_reason = COALESCE(?, route_reason) "
-            "WHERE id = ? AND status = 'running'",
+            f"WHERE id = ? AND status = 'running'{owner_clause}",
             (
                 status,
                 result,
@@ -406,6 +549,7 @@ def complete_task(
                 routed_model,
                 route_reason,
                 task_id,
+                *owner_params,
             ),
         )
         if cur.rowcount > 0:
@@ -515,7 +659,7 @@ def complete_task(
             "tokens_used = COALESCE(?, tokens_used), "
             "routed_model = COALESCE(?, routed_model), "
             "route_reason = COALESCE(?, route_reason) "
-            "WHERE id = ? AND status = 'cancelling'",
+            f"WHERE id = ? AND status = 'cancelling'{owner_clause}",
             (
                 now,
                 conversation_id,
@@ -523,44 +667,77 @@ def complete_task(
                 routed_model,
                 route_reason,
                 task_id,
+                *owner_params,
             ),
         )
         if cur.rowcount > 0:
             return "cancelled"
 
-        row = conn.execute("SELECT status FROM tasks WHERE id = ?", (task_id,)).fetchone()
-        return str(row["status"]) if row else None
+        row = conn.execute(
+            "SELECT status, worker_id FROM tasks WHERE id = ?",
+            (task_id,),
+        ).fetchone()
+        if not row:
+            return None
+        if (
+            norm_wid is not None
+            and row["worker_id"] != norm_wid
+            and row["status"] in ("running", "pending", "cancelling", "awaiting_approval")
+        ):
+            return "reclaimed"
+        return str(row["status"])
 
 
-def reconcile_interrupted_task(task_id: int) -> str | None:
+def reconcile_interrupted_task(
+    task_id: int,
+    *,
+    worker_id: str | None = None,
+) -> str | None:
     """Atomically finalize a 'cancelling' task as cancelled, or requeue if still 'running'."""
     now = _now()
-    with _transaction() as conn:
+    norm_wid = (worker_id or "").strip() or None
+    owner_clause = " AND worker_id = ?" if norm_wid is not None else ""
+    owner_params: tuple[object, ...] = (norm_wid,) if norm_wid is not None else ()
+    with _transaction(immediate=True) as conn:
         cur = conn.execute(
-            "UPDATE tasks SET status = 'cancelled', "
+            "UPDATE tasks SET status = 'cancelled', worker_version = NULL, "
+            "worker_id = NULL, heartbeat_at = NULL, "
             "error = COALESCE(error, 'Cancelled by user.'), updated_at = ? "
-            "WHERE id = ? AND status = 'cancelling'",
-            (now, task_id),
+            f"WHERE id = ? AND status = 'cancelling'{owner_clause}",
+            (now, task_id, *owner_params),
         )
         if cur.rowcount > 0:
             return "cancelled"
 
         cur = conn.execute(
-            "UPDATE tasks SET status = 'pending', worker_version = NULL, updated_at = ? "
-            "WHERE id = ? AND status = 'running'",
-            (now, task_id),
+            "UPDATE tasks SET status = 'pending', worker_version = NULL, "
+            "worker_id = NULL, heartbeat_at = NULL, updated_at = ? "
+            f"WHERE id = ? AND status = 'running'{owner_clause}",
+            (now, task_id, *owner_params),
         )
         if cur.rowcount > 0:
             return "pending"
 
-        row = conn.execute("SELECT status FROM tasks WHERE id = ?", (task_id,)).fetchone()
-        return str(row["status"]) if row else None
+        row = conn.execute(
+            "SELECT status, worker_id FROM tasks WHERE id = ?",
+            (task_id,),
+        ).fetchone()
+        if not row:
+            return None
+        if (
+            norm_wid is not None
+            and row["worker_id"] != norm_wid
+            and row["status"] in ("running", "pending", "cancelling", "awaiting_approval")
+        ):
+            return "reclaimed"
+        return str(row["status"])
 
 
 def requeue_task(task_id: int) -> bool:
-    with _transaction() as conn:
+    with _transaction(immediate=True) as conn:
         cur = conn.execute(
-            "UPDATE tasks SET status = 'pending', worker_version = NULL, updated_at = ? "
+            "UPDATE tasks SET status = 'pending', worker_version = NULL, "
+            "worker_id = NULL, heartbeat_at = NULL, updated_at = ? "
             "WHERE id = ? AND status = 'running'",
             (_now(), task_id),
         )
@@ -569,15 +746,17 @@ def requeue_task(task_id: int) -> bool:
 
 def requeue_running_tasks() -> int:
     now = _now()
-    with _transaction() as conn:
+    with _transaction(immediate=True) as conn:
         conn.execute(
-            "UPDATE tasks SET status = 'cancelled', "
+            "UPDATE tasks SET status = 'cancelled', worker_version = NULL, "
+            "worker_id = NULL, heartbeat_at = NULL, "
             "error = COALESCE(error, 'Cancelled before worker restart.'), updated_at = ? "
             "WHERE status = 'cancelling'",
             (now,),
         )
         cur = conn.execute(
-            "UPDATE tasks SET status = 'pending', worker_version = NULL, updated_at = ? "
+            "UPDATE tasks SET status = 'pending', worker_version = NULL, "
+            "worker_id = NULL, heartbeat_at = NULL, updated_at = ? "
             "WHERE status = 'running'",
             (now,),
         )
@@ -595,6 +774,7 @@ def list_tasks(
     status: str | None = None,
     *,
     exclude_sources: tuple[str, ...] = (),
+    lane: str | None = None,
 ) -> list[dict]:
     clauses: list[str] = []
     params: list[object] = []
@@ -605,6 +785,11 @@ def list_tasks(
         placeholders = ",".join("?" for _ in exclude_sources)
         clauses.append(f"(source IS NULL OR source NOT IN ({placeholders}))")
         params.extend(exclude_sources)
+    norm_lane = _normalize_worker_lane(lane)
+    if norm_lane == "fast":
+        clauses.append("(lane = 'fast' OR lane IS NULL)")
+    elif norm_lane == "heavy":
+        clauses.append("lane = 'heavy'")
     params.append(limit)
     where_sql = f"WHERE {' AND '.join(clauses)} " if clauses else ""
     with _transaction() as conn:
@@ -621,12 +806,22 @@ def is_cancel_requested(task_id: int) -> bool:
         return bool(row and row["status"] in ("cancelling", "cancelled"))
 
 
-def mark_task_cancelled(task_id: int, error: str | None = None) -> bool:
-    with _transaction() as conn:
+def mark_task_cancelled(
+    task_id: int,
+    error: str | None = None,
+    *,
+    worker_id: str | None = None,
+) -> bool:
+    norm_wid = (worker_id or "").strip() or None
+    owner_clause = " AND worker_id = ?" if norm_wid is not None else ""
+    owner_params: tuple[object, ...] = (norm_wid,) if norm_wid is not None else ()
+    with _transaction(immediate=True) as conn:
         cur = conn.execute(
-            "UPDATE tasks SET status = 'cancelled', error = COALESCE(?, error), updated_at = ? "
-            "WHERE id = ? AND status IN ('running', 'cancelling')",
-            (error, _now(), task_id),
+            "UPDATE tasks SET status = 'cancelled', worker_version = NULL, "
+            "worker_id = NULL, heartbeat_at = NULL, "
+            "error = COALESCE(?, error), updated_at = ? "
+            f"WHERE id = ? AND status IN ('running', 'cancelling'){owner_clause}",
+            (error, _now(), task_id, *owner_params),
         )
         return cur.rowcount > 0
 
@@ -662,6 +857,7 @@ def create_approval(
     requested_action: str,
     ttl_seconds: int = DEFAULT_APPROVAL_TTL_SECONDS,
     now: datetime | str | None = None,
+    context_hash: str | None = None,
 ) -> dict | None:
     """Atomically create a pending approval (idempotent) and move task to awaiting_approval."""
     now_dt = _now_dt(now)
@@ -671,6 +867,7 @@ def create_approval(
     clean_reason = _redact_memory(reason)
     clean_action = _redact_memory(requested_action)
     clamped_risk = max(1, min(10, int(risk_score)))
+    norm_hash = (context_hash or "").strip() or None
 
     with _transaction(immediate=True) as conn:
         task_row = conn.execute(
@@ -686,27 +883,44 @@ def create_approval(
             (task_id,),
         ).fetchone()
         if existing is not None:
-            if task_row["status"] in ("pending", "running"):
-                conn.execute(
-                    "UPDATE tasks SET status = 'awaiting_approval', worker_version = NULL, "
-                    "updated_at = ? WHERE id = ?",
-                    (now_iso, task_id),
-                )
-            return dict(existing)
+            existing_hash = existing["context_hash"]
+            if norm_hash is None or existing_hash == norm_hash:
+                if task_row["status"] in ("pending", "running"):
+                    conn.execute(
+                        "UPDATE tasks SET status = 'awaiting_approval', worker_version = NULL, "
+                        "worker_id = NULL, heartbeat_at = NULL, updated_at = ? WHERE id = ?",
+                        (now_iso, task_id),
+                    )
+                return dict(existing)
+            # Context changed -> expire superseded pending approval and create a fresh one.
+            conn.execute(
+                "UPDATE approvals SET status = 'expired', decided_by = 'context_changed', "
+                "decided_at = ? WHERE id = ? AND status = 'pending'",
+                (now_iso, existing["id"]),
+            )
 
         if task_row["status"] not in ("pending", "running", "awaiting_approval"):
             return None
 
         cur = conn.execute(
             "INSERT INTO approvals ("
-            "task_id, risk_score, reason, requested_action, status, expires_at, created_at"
-            ") VALUES (?, ?, ?, ?, 'pending', ?, ?)",
-            (task_id, clamped_risk, clean_reason, clean_action, expires_iso, now_iso),
+            "task_id, risk_score, reason, requested_action, status, expires_at, "
+            "created_at, context_hash"
+            ") VALUES (?, ?, ?, ?, 'pending', ?, ?, ?)",
+            (
+                task_id,
+                clamped_risk,
+                clean_reason,
+                clean_action,
+                expires_iso,
+                now_iso,
+                norm_hash,
+            ),
         )
         approval_id = int(cur.lastrowid)
         conn.execute(
             "UPDATE tasks SET status = 'awaiting_approval', worker_version = NULL, "
-            "updated_at = ? WHERE id = ?",
+            "worker_id = NULL, heartbeat_at = NULL, updated_at = ? WHERE id = ?",
             (now_iso, task_id),
         )
         row = conn.execute("SELECT * FROM approvals WHERE id = ?", (approval_id,)).fetchone()
@@ -724,12 +938,26 @@ def get_pending_approval_for_task(task_id: int) -> dict | None:
         return dict(row) if row else None
 
 
-def has_approved_approval(task_id: int) -> bool:
+def has_approved_approval(
+    task_id: int,
+    *,
+    context_hash: str | None = None,
+) -> bool:
+    norm_hash = (context_hash or "").strip() or None
     with _transaction() as conn:
-        row = conn.execute(
-            "SELECT 1 FROM approvals WHERE task_id = ? AND status = 'approved' LIMIT 1",
-            (task_id,),
-        ).fetchone()
+        if norm_hash is not None:
+            row = conn.execute(
+                "SELECT 1 FROM approvals "
+                "WHERE task_id = ? AND status = 'approved' "
+                "AND (context_hash = ? OR context_hash IS NULL) "
+                "LIMIT 1",
+                (task_id, norm_hash),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT 1 FROM approvals WHERE task_id = ? AND status = 'approved' LIMIT 1",
+                (task_id,),
+            ).fetchone()
         return row is not None
 
 
