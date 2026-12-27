@@ -9,7 +9,7 @@ Enqueue prompts from any MCP-compatible client or from Discord, execute them asy
 
 ## Demo
 
-<!-- TODO(v1.0): record assets/demo.gif (~10-15s) and uncomment: ![mcp-gateway demo](assets/demo.gif) -->
+![mcp-gateway demo](assets/demo.gif)
 
 ## Architecture
 
@@ -31,9 +31,9 @@ flowchart LR
 ## Features
 
 - **Async MCP task queue**: Submit prompts, poll status, list history, and cancel pending jobs via standard MCP tools.
-- **Discord bot frontend (`discord_bot.py`)**: Send tasks from desktop or mobile using slash commands (`/ask`, `/status`, `/tasks`, `/cancel`, `/models`), get live status updates, auto-chunked code blocks or `.md` file attachments for long outputs, and reply-to-continue conversation follow-ups.
+- **Discord bot frontend (`discord_bot.py`)**: Send tasks from desktop or mobile using slash commands (`/ask`, `/status`, `/tasks`, `/cancel`, `/models`, `/route`, `/project`, `/channel`, `/compact`), get live status updates, auto-chunked code blocks or `.md` file attachments for long outputs, and reply-to-continue conversation follow-ups.
 - **Fail-closed security**: Requires an explicit `DISCORD_ALLOWED_USER_IDS` allowlist, optional channel allowlist, and optional `DISCORD_ALLOWED_WORKDIRS` path sandboxing.
-- **Reliable SQLite storage**: WAL journal mode, `busy_timeout`, per-transaction connection cleanup (`contextlib.closing`), and automatic schema migrations (`model`, `effort`, `conversation_id`, `tokens_used`, `source`).
+- **Reliable SQLite storage**: WAL journal mode, `busy_timeout`, per-transaction connection cleanup (`contextlib.closing`), and automatic schema migrations (`model`, `effort`, `conversation_id`, `tokens_used`, `source`, `routed_model`, `route_reason`, `output_mode`, `channel_id`, `lane`, `worker_id`, `heartbeat_at` columns plus the `channels` and `approvals` tables).
 - **Headless execution via `agy`**: Discovers `agy` automatically (`--agy-bin`, `AGY_BIN`, `ANTIGRAVITY_AGENTAPI_EXE`, `PATH`, or `~/.gemini/bin/`) and runs tasks non-interactively with `--output-format json`.
 - **Direct result capture**: Parses the JSON output stream from `agy` and writes results, errors, `conversation_id`, and `tokens_used` directly to `queue.db`.
 - **Windows & cross-platform hardened**: UTF-8 stdio reconfiguration, clean process-tree teardown after exit grace period, long-prompt `stdin` fallback (> 20,000 chars), graceful `SIGINT`/`SIGTERM` requeueing, and optional `--recover-running` startup recovery.
@@ -87,19 +87,19 @@ Add `mcp-gateway` to your MCP client configuration (e.g. `mcp_config.json`):
 1. Open the [Discord Developer Portal](https://discord.com/developers/applications) and click **New Application**.
 2. Go to **Bot** → click **Reset Token** → copy and save your bot token safely.
 3. Under **Bot → Privileged Gateway Intents**, enable **Message Content Intent** if you want reply follow-ups or dedicated listen channels.
-   - Prefer slash-commands-only mode without privileged intents? Leave it off and set `DISCORD_MESSAGE_CONTENT_INTENT=0` in `.env`.
+    - Prefer slash-commands-only mode without privileged intents? Leave it off and set `DISCORD_MESSAGE_CONTENT_INTENT=0` in `.env`.
 
 ### Step 2: Invite the Bot to Your Server
 
 1. Go to **OAuth2 → URL Generator**.
 2. Under **Scopes**, check **both**:
-   - `bot`
-   - `applications.commands`
+    - `bot`
+    - `applications.commands`
 3. Under **Bot Permissions**, check:
-   - `Send Messages`
-   - `Read Message History`
-   - `Attach Files`
-   - `Add Reactions`
+    - `Send Messages`
+    - `Read Message History`
+    - `Attach Files`
+    - `Add Reactions`
 4. Open the generated URL in your browser and add the bot to your Discord server.
 
 ### Step 3: Copy Your Discord IDs
@@ -163,7 +163,7 @@ Open two terminals in the project directory:
 .venv/bin/python discord_bot.py
 ```
 
-Slash commands are registered and synced **automatically** when the bot starts (`Synced 6 slash command(s) to guild ...`). You do not need to add commands manually in the Discord Developer Portal. If they do not show up right away, press `Ctrl+R` in Discord.
+Slash commands are registered and synced **automatically** when the bot starts (`Synced 9 slash command(s) to guild ...`). You do not need to add commands manually in the Discord Developer Portal. If they do not show up right away, press `Ctrl+R` in Discord.
 
 ### Step 6: Run Your First Task & Reply Follow-ups
 
@@ -173,7 +173,10 @@ Slash commands are registered and synced **automatically** when the bot starts (
    ```
 2. Watch the status message update from `pending` → `running` → `done` with the answer, model, token usage, and ``conv: `<id>` ``.
 3. **Follow-ups:** Reply directly to any bot task result message containing ``conv: `<id>` `` to continue the exact same `agy` conversation.
-4. **Reaction controls (one-click Stop & Retry):** The bot auto-reacts with `🛑` on queued/running task messages — click `🛑` (or react `⛔`) to cancel a `pending` task or terminate a `running` `agy` process. When a task ends in `failed` or `cancelled`, the bot adds `🔄` so you can re-queue it with one click. (Only users in `DISCORD_ALLOWED_USER_IDS` can trigger reaction controls.)
+4. **Reaction controls (Approvals, Stop & Retry):**
+    - **Approvals (`✅` / `❌`):** When a risk `8–9/10` task enters `awaiting_approval`, the bot auto-reacts with `✅` (approve and resume) and `❌` (deny and cancel). Only users in `DISCORD_ALLOWED_USER_IDS` in the task's **originating channel** can approve or deny.
+    - **Stop (`🛑` / `⛔`):** The bot auto-reacts with `🛑` on queued/running task messages — click `🛑` (or react `⛔`) to cancel a `pending` task or terminate a `running` `agy` process.
+    - **Retry (`🔄`):** When a task ends in `failed` or `cancelled`, the bot adds `🔄` so you can re-queue it with one click. (Only users in `DISCORD_ALLOWED_USER_IDS` can trigger reaction controls.)
 
 ### Discord Slash Commands
 
@@ -181,6 +184,9 @@ Slash commands are registered and synced **automatically** when the bot starts (
 | :--- | :--- | :--- |
 | `/ask` | `prompt`, `[model]`, `[effort]`, `[workdir]`, `[conversation_id]`, `[verbose=False]`, `[attachment]` | Enqueues a task and streams status updates (`pending` → `running` → result or `.md` attachment). Attachments are saved safely to `<workdir>/inbox/` and referenced by relative path. |
 | `/project create` | `slug` | Creates `<WORKSPACE_ROOT>/<slug>/inbox/` and an empty `README.md` (traversal/symlink/reserved-name safe). |
+| `/channel setup` | `[name]`, `[workdir]`, `[skills]`, `[reset_memory=False]` | Binds the current channel to a default `workdir` and Markdown skills from `./skills/<name>.md` (use `'none'` to clear skills or `reset_memory=True` to clear stored memory). |
+| `/channel info` | — | Shows the configured `workdir`, skills, `tasks_since_compact`, and redacted memory summary for the current channel (or reports that it is stateless). |
+| `/compact` | `[limit=10]` | Summarizes recent completed tasks (`1`–`20`) into the channel's rolling memory using the `simple` router tier. |
 | `/status` | `task_id` | Shows metadata and result/error for a specific task. |
 | `/tasks` | `[status]`, `[limit=10]` | Lists recent tasks (`1`–`20`), optionally filtered by status. |
 | `/cancel` | `task_id` | Cancels a `pending` task or stops a `running` task (`cancelling` → `cancelled`). |
@@ -252,7 +258,7 @@ Preview routing decisions locally at zero token cost:
 .venv/bin/python worker.py --once
 ```
 
-### Mac / Linux & Windows Unattended Launcher (`scripts/start.ps1`)
+### Windows Unattended Launcher (`scripts/start.ps1`)
 
 For unattended Windows runs, `scripts/start.ps1` runs preflight config/security checks (`discord_bot.py --check-config` and `worker.py --check-security`) and opens three panes in Windows Terminal (`wt.exe`, falling back to three separate PowerShell windows):
 
@@ -312,7 +318,7 @@ All worker options can be passed as CLI flags or environment variables (in shell
 | `--strict-sandbox` / `--no-strict-sandbox` | `WORKSPACE_STRICT_SANDBOX` | on (`1`) | Fail closed if running as Admin/root, without `--sandbox`, with `--skip-permissions`, or if `WORKSPACE_ROOT` overlaps `mcp-gateway`/`.env`/`queue.db`. |
 | `--require-os-user` | `WORKER_REQUIRED_USER` | any | Refuse to start `worker.py` unless running as this OS account (e.g. `agy-worker`). |
 | `--check-security` | — | off | Print runtime sandbox checks (never prints secrets) and exit `0`/`1`. |
-| `--output-mode` | `OUTPUT_MODE` | `terse` | Default response verbosity (`terse` instructs `agy` to reply in max 5–6 lines, write details into `README.md` for coding/project work, and never create/modify files for informational questions or web searches unless asked—including URLs inline; `verbose` sends the raw prompt). |
+| `--output-mode` | `OUTPUT_MODE` | `terse` | Default response verbosity (`terse` replies in max 5–6 lines, writes coding/project details into `README.md`, and for informational/Q&A/web-search/shopping tasks answers inline without creating or modifying files or `README.md`, emits no `file:///` links, includes only exact URLs retrieved from tool/search output, and checks current prices/taxes/VAT; `verbose` sends the raw prompt). |
 | `--channel-memory-max-chars` | `CHANNEL_MEMORY_MAX_CHARS` | `2000` | Maximum characters of per-channel `[Memory]` injected into prompts and saved by `/compact`. |
 | `--skills-dir` | `SKILLS_DIR` | `<gateway_dir>/skills` | Directory containing safe Markdown skill files (`<name>.md`) loaded for configured channels (defaults to the `skills/` folder inside the `mcp-gateway` installation directory). |
 | `--guardrails` / `--no-guardrails` | `GUARDRAILS_PROMPT_CHECK` | on (`1`) | Enable layered prompt risk classification (`allow`, `ask` for risk 8–9/10 requiring Discord approval, `block` for risk 10/10). |
@@ -338,30 +344,30 @@ See `.env.example` for all `DISCORD_*` variables.
 Do **not** rely on regex prompt filtering alone — an LLM can bypass text blocklists using obfuscated scripts, indirect prompt injection, or environment variables. `mcp-gateway` enforces **four layered defenses** so the boundary cannot be silently bypassed:
 
 1. **Layer 1 — Prompt guardrails & Human-in-the-Loop Approvals (v0.7):** `guardrails.classify_prompt_risk()` classifies prompts into `allow` (risk `1`), `ask` (risk `8–9/10`), or `block` (risk `10/10`, unapprovable).
-   - **`block` (never approvable):** destructive/credential-tampering actions (`rm -rf /`, `System32`, `format C:`, `reg delete`, `icacls`, `Invoke-WebRequest`/`iex`, `curl | bash`, `powershell -EncodedCommand`, `.env` / `id_rsa`, `..\..\`).
-   - **`ask` (requires Discord `✅`/`❌` approval, 0 `agy` tokens spent while waiting):** package installs (`pip install`, `npm install`, `winget`, `apt`), recursive deletes inside `WORKSPACE_ROOT`, `git push --force` / `git reset --hard`, and explicit outside-`workdir` paths.
-   - Only users in `DISCORD_ALLOWED_USER_IDS` can approve (`✅`) or deny (`❌`), and only in the task's originating channel. Unapproved requests expire after `APPROVAL_TTL_SECONDS` (default `600s`) and **fail closed** to `cancelled`.
+    - **`block` (never approvable):** destructive/credential-tampering actions (`rm -rf /`, `System32`, `format C:`, `reg delete`, `icacls`, `Invoke-WebRequest`/`iex`, `curl | bash`, `powershell -EncodedCommand`, `.env` / `id_rsa`, `..\..\`).
+    - **`ask` (requires Discord `✅`/`❌` approval, 0 `agy` tokens spent while waiting):** package installs (`pip install`, `npm install`, `winget`, `apt`), recursive deletes inside `WORKSPACE_ROOT`, `git push --force` / `git reset --hard`, and explicit outside-`workdir` paths.
+    - Only users in `DISCORD_ALLOWED_USER_IDS` can approve (`✅`) or deny (`❌`), and only in the task's originating channel. Unapproved requests expire after `APPROVAL_TTL_SECONDS` (default `600s`) and **fail closed** to `cancelled`.
 2. **Layer 2 — Strict `WORKSPACE_ROOT` containment + `agy --sandbox`:**
-   - Rejects unsafe roots: drive/filesystem roots, the user home directory, the `mcp-gateway` repo folder (or its parent/children), and any folder containing `queue.db`.
-   - Every task `workdir` is validated via `Path.resolve().is_relative_to(WORKSPACE_ROOT.resolve())` (blocks `..` traversal and symlink escapes).
-   - With `WORKSPACE_STRICT_SANDBOX=1` (default), `worker.py` **refuses to start** if running as Administrator/root, if `--no-sandbox` is passed, or if `--skip-permissions` is enabled.
+    - Rejects unsafe roots: drive/filesystem roots, the user home directory, the `mcp-gateway` repo folder (or its parent/children), and any folder containing `queue.db`.
+    - Every task `workdir` is validated via `Path.resolve().is_relative_to(WORKSPACE_ROOT.resolve())` (blocks `..` traversal and symlink escapes).
+    - With `WORKSPACE_STRICT_SANDBOX=1` (default), `worker.py` **refuses to start** if running as Administrator/root, if `--no-sandbox` is passed, or if `--skip-permissions` is enabled.
 3. **Layer 3 — Subprocess secret isolation & output redaction:**
-   - Both `worker.py` and `router.py` strip `DISCORD_*`, `QUEUE_DB_PATH`, `WORKER_*`, `ROUTER_*`, `GUARDRAILS_*`, and `WORKSPACE_STRICT_*` from the environment passed to `agy` child processes.
-   - Outputs and errors returned by `agy` are scrubbed with `guardrails.redact_secrets()` (masks `DISCORD_BOT_TOKEN`, GitHub/Google/`sk-` API tokens, and private key blocks).
+    - Both `worker.py` and `router.py` strip `DISCORD_*`, `QUEUE_DB_PATH`, `WORKER_*`, `ROUTER_*`, `GUARDRAILS_*`, and `WORKSPACE_STRICT_*` from the environment passed to `agy` child processes.
+    - Outputs and errors returned by `agy` are scrubbed with `guardrails.redact_secrets()` (masks `DISCORD_BOT_TOKEN`, GitHub/Google/`sk-` API tokens, and private key blocks).
 4. **Layer 4 — Real OS-level isolation (unbypassable kernel boundary):**
-   - On Windows, run the helper script from an Administrator PowerShell prompt to create a dedicated **non-admin** local user (`agy-worker`) granted Modify access **only** on `WORKSPACE_ROOT` and explicitly denied read access on `.env`:
+    - On Windows, run the helper script from an Administrator PowerShell prompt to create a dedicated **non-admin** local user (`agy-worker`) granted Modify access **only** on `WORKSPACE_ROOT` and explicitly denied read access on `.env`:
 
-```powershell
-.\scripts\setup_sandbox_user.ps1 -WorkspaceRoot "D:\agent-workspace"
-```
+    ```powershell
+    .\scripts\setup_sandbox_user.ps1 -WorkspaceRoot "D:\agent-workspace"
+    ```
 
-   - Add `WORKER_REQUIRED_USER=agy-worker` to `.env` so `worker.py` refuses to run under your main account, and verify with:
+    - Add `WORKER_REQUIRED_USER=agy-worker` to `.env` so `worker.py` refuses to run under your main account, and verify with:
 
-```powershell
-.\.venv\Scripts\python.exe worker.py --check-security
-```
+    ```powershell
+    .\.venv\Scripts\python.exe worker.py --check-security
+    ```
 
-   - For the strongest possible isolation on any OS, run `worker.py` + `agy` inside a container or VM with only `WORKSPACE_ROOT` mounted.
+    - For the strongest possible isolation on any OS, run `worker.py` + `agy` inside a container or VM with only `WORKSPACE_ROOT` mounted.
 
 > **Security Notes (Read Before Unattended Use):**
 > - **`AGY_MODE=auto` & `--skip-permissions`:** `AGY_MODE=auto` lets `agy` execute tool actions automatically inside its allowed scope, and `--skip-permissions` (`--dangerously-skip-permissions`) disables interactive confirmations (rejected automatically when `WORKSPACE_STRICT_SANDBOX=1`). Never enable `--skip-permissions` on an unrestricted host or without OS-level isolation.
@@ -420,7 +426,7 @@ Default run (`--turns 20 --compact-every 5 --memory-max-chars 2000`):
 ### 2. Smart Model Router (v0.3 Heuristic, 0 Routing Tokens)
 
 - **Suite:** `24` bilingual (EN/RO) prompts — **Accuracy:** **`24/24` (`100.0%`)**, misclassifications: `0`
-- **Overhead:** **`0` routing tokens spent** — **Latency:** `~1.4 ms` total (`~0.06 ms/prompt`) *(measured: `1.373–1.377 ms` / `0.0572–0.0574 ms/prompt`)*
+- **Overhead:** **`0` routing tokens spent** — **Latency:** `~1.4 ms` total (`~0.06 ms/prompt`) *(measured: `1.412 ms` / `0.0588 ms/prompt` text; `1.398 ms` / `0.0582 ms/prompt` JSON)*
 - **Tier distribution:** `simple: 8`, `medium: 6`, `hard: 6`, `orchestrator: 4` (raw workload: `8,642` tokens)
 
 | Comparison | Routed Weighted Tokens | Baseline Weighted Tokens | Estimated Savings |
@@ -437,8 +443,8 @@ Default run (`--turns 20 --compact-every 5 --memory-max-chars 2000`):
 
 | Metric | Unoptimized Baseline | Full `mcp-gateway` Stack | Estimated Savings |
 | :--- | :--- | :--- | :--- |
-| **Raw tokens** | `98,636` | `11,002` | **`87,634` saved (`88.8%` / `88.85%`)** |
-| **Cost-weighted tokens** | `789,088.0` | `49,534.0` | **`739,554.0` saved (`93.7%` / `93.72%`)** |
+| **Raw tokens** | `98,636` | `12,208` | **`86,428` saved (`87.6%` / `87.62%`)** |
+| **Cost-weighted tokens** | `789,088.0` | `56,089.0` | **`732,999.0` saved (`92.9%` / `92.89%`)** |
 
 ### 4. Multi-Compaction Pipeline Recall Check (3 Sequential Passes)
 
@@ -509,5 +515,5 @@ All tests use Python's stdlib `unittest` with temporary SQLite databases and moc
 - [x] **v0.7** — Human-in-the-loop Discord `✅`/`❌` approvals for risk 8–9/10 actions (fail-closed TTLs).
 - [x] **v0.8** — Bounded multi-worker concurrency with `fast`/`heavy` lanes, heartbeats, worker fencing, `context_hash` approval binding, and MCP `cancel_task` parity.
 - [x] **v1.0** — MIT License, 24/24 router benchmark + 3-pass recall check, `scripts/start.ps1` unattended launcher, `scripts/install_shortcut.ps1`, and `scripts/ctl.py` read-only status CLI.
-- [ ] Record `assets/demo.gif` (~10–15s walkthrough) and enable it under **Demo**.
+- [x] Record `assets/demo.gif` (~10–15s walkthrough) and enable it under **Demo**.
 - [ ] *(Optional v1.1)* System tray controller / web status dashboard.

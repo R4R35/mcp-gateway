@@ -137,10 +137,11 @@ SIMPLE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
         r"\b(search (?:the )?(?:web|online|google|internet)|"
         r"check (?:https?://)?[\w.-]+\.(?:org|com|net|io|dev|ro|edu|gov)|"
-        r"find (?:me )?(?:the )?(?:link|url|docs|documentation|price|news|latest)|"
+        r"find (?:me )?(?:a |the )?(?:good |best )?(?:deal|deals|price|prices|offer|offers|link|url|docs|documentation|news|latest)|"
+        r"best (?:deal|deals|price|prices)\b|"
         r"give me (?:the )?(?:link|url)|latest news\b|"
         r"who (?:is|was)\b|when (?:is|was|did)\b|where (?:is|can i find)\b|"
-        r"caut[aă] pe (?:net|web|google|internet)|"
+        r"caut[aă](?:-?mi)?\b|s[aă][- ]?(?:i?mi\s+)?cau[tț]i\b|un deal bun\b|cel mai bun pre[tț]\b|"
         r"g[aă]se[sș]te(?:-mi)? (?:link|url|pre[tț]|[sș]tiri|documenta[tț]i)|"
         r"d[aă]-?mi (?:un |ni[sș]te )?(?:link|url)|"
         r"care este\b|care sunt\b|unde g[aă]sesc\b|c[aâ]t cost[aă]\b|ultimele [sș]tiri\b)",
