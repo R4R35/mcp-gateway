@@ -2,7 +2,7 @@ import os
 import sqlite3
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import guardrails
@@ -16,22 +16,35 @@ def reload_db_path() -> Path:
     return DB_PATH
 
 
-def get_conn() -> sqlite3.Connection:
-    conn = sqlite3.connect(DB_PATH, timeout=10.0)
+def get_conn(*, isolation_level: str | None = "") -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH, timeout=10.0, isolation_level=isolation_level)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute("PRAGMA busy_timeout=10000;")
+    conn.execute("PRAGMA foreign_keys=ON;")
     return conn
 
 
 @contextmanager
-def _transaction() -> Iterator[sqlite3.Connection]:
-    with closing(get_conn()) as conn:
-        with conn:
-            yield conn
+def _transaction(*, immediate: bool = False) -> Iterator[sqlite3.Connection]:
+    if immediate:
+        with closing(get_conn(isolation_level=None)) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield conn
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+            else:
+                conn.execute("COMMIT")
+    else:
+        with closing(get_conn()) as conn:
+            with conn:
+                yield conn
 
 
 DEFAULT_CHANNEL_MEMORY_MAX_CHARS = 2000
+DEFAULT_APPROVAL_TTL_SECONDS = 600
 QUEUE_PROTOCOL_VERSION = 6
 
 OPTIONAL_COLUMNS: tuple[tuple[str, str], ...] = (
@@ -156,9 +169,52 @@ def init_db() -> None:
             """
         )
 
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS approvals (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id INTEGER NOT NULL,
+                risk_score INTEGER NOT NULL,
+                reason TEXT NOT NULL,
+                requested_action TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                expires_at TEXT NOT NULL,
+                decided_by TEXT,
+                decided_at TEXT,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
+            )
+        """)
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_approvals_task_status "
+            "ON approvals (task_id, status)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_approvals_status_expires "
+            "ON approvals (status, expires_at)"
+        )
+
+
+def _now_dt(now: datetime | str | None = None) -> datetime:
+    if now is None:
+        return datetime.now(timezone.utc)
+    if isinstance(now, datetime):
+        return now.astimezone(timezone.utc) if now.tzinfo else now.replace(tzinfo=timezone.utc)
+    return _parse_iso_utc(now)
+
+
+def _iso_now(now: datetime | str | None = None) -> str:
+    return _now_dt(now).isoformat()
+
+
+def _parse_iso_utc(ts: str) -> datetime:
+    parsed = datetime.fromisoformat(ts)
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
 
 def _now() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return _iso_now()
 
 
 def enqueue(
@@ -577,13 +633,18 @@ def mark_task_cancelled(task_id: int, error: str | None = None) -> bool:
 
 def cancel_task(task_id: int) -> bool:
     now = _now()
-    with _transaction() as conn:
+    with _transaction(immediate=True) as conn:
         cur = conn.execute(
-            "UPDATE tasks SET status = 'cancelled', updated_at = ? "
-            "WHERE id = ? AND status = 'pending'",
+            "UPDATE tasks SET status = 'cancelled', worker_version = NULL, updated_at = ? "
+            "WHERE id = ? AND status IN ('pending', 'awaiting_approval')",
             (now, task_id),
         )
         if cur.rowcount > 0:
+            conn.execute(
+                "UPDATE approvals SET status = 'denied', decided_by = 'cancelled', "
+                "decided_at = ? WHERE task_id = ? AND status = 'pending'",
+                (now, task_id),
+            )
             return True
         cur = conn.execute(
             "UPDATE tasks SET status = 'cancelling', updated_at = ? "
@@ -591,6 +652,185 @@ def cancel_task(task_id: int) -> bool:
             (now, task_id),
         )
         return cur.rowcount > 0
+
+
+def create_approval(
+    task_id: int,
+    *,
+    risk_score: int,
+    reason: str,
+    requested_action: str,
+    ttl_seconds: int = DEFAULT_APPROVAL_TTL_SECONDS,
+    now: datetime | str | None = None,
+) -> dict | None:
+    """Atomically create a pending approval (idempotent) and move task to awaiting_approval."""
+    now_dt = _now_dt(now)
+    now_iso = now_dt.isoformat()
+    ttl = max(1, int(ttl_seconds))
+    expires_iso = (now_dt + timedelta(seconds=ttl)).isoformat()
+    clean_reason = _redact_memory(reason)
+    clean_action = _redact_memory(requested_action)
+    clamped_risk = max(1, min(10, int(risk_score)))
+
+    with _transaction(immediate=True) as conn:
+        task_row = conn.execute(
+            "SELECT id, status FROM tasks WHERE id = ?",
+            (task_id,),
+        ).fetchone()
+        if not task_row:
+            return None
+
+        existing = conn.execute(
+            "SELECT * FROM approvals WHERE task_id = ? AND status = 'pending' "
+            "ORDER BY id DESC LIMIT 1",
+            (task_id,),
+        ).fetchone()
+        if existing is not None:
+            if task_row["status"] in ("pending", "running"):
+                conn.execute(
+                    "UPDATE tasks SET status = 'awaiting_approval', worker_version = NULL, "
+                    "updated_at = ? WHERE id = ?",
+                    (now_iso, task_id),
+                )
+            return dict(existing)
+
+        if task_row["status"] not in ("pending", "running", "awaiting_approval"):
+            return None
+
+        cur = conn.execute(
+            "INSERT INTO approvals ("
+            "task_id, risk_score, reason, requested_action, status, expires_at, created_at"
+            ") VALUES (?, ?, ?, ?, 'pending', ?, ?)",
+            (task_id, clamped_risk, clean_reason, clean_action, expires_iso, now_iso),
+        )
+        approval_id = int(cur.lastrowid)
+        conn.execute(
+            "UPDATE tasks SET status = 'awaiting_approval', worker_version = NULL, "
+            "updated_at = ? WHERE id = ?",
+            (now_iso, task_id),
+        )
+        row = conn.execute("SELECT * FROM approvals WHERE id = ?", (approval_id,)).fetchone()
+        assert row is not None
+        return dict(row)
+
+
+def get_pending_approval_for_task(task_id: int) -> dict | None:
+    with _transaction() as conn:
+        row = conn.execute(
+            "SELECT * FROM approvals WHERE task_id = ? AND status = 'pending' "
+            "ORDER BY id DESC LIMIT 1",
+            (task_id,),
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def has_approved_approval(task_id: int) -> bool:
+    with _transaction() as conn:
+        row = conn.execute(
+            "SELECT 1 FROM approvals WHERE task_id = ? AND status = 'approved' LIMIT 1",
+            (task_id,),
+        ).fetchone()
+        return row is not None
+
+
+def resolve_approval(
+    approval_id: int,
+    decision: str,
+    decided_by: str | int,
+    *,
+    now: datetime | str | None = None,
+) -> dict | None:
+    """Atomically resolve a pending approval; idempotent and fail-closed on expiry."""
+    normalized = (decision or "").strip().lower()
+    if normalized not in ("approved", "denied"):
+        raise ValueError("decision must be 'approved' or 'denied'.")
+    actor = str(decided_by).strip() or "unknown"
+    now_dt = _now_dt(now)
+    now_iso = now_dt.isoformat()
+
+    with _transaction(immediate=True) as conn:
+        row = conn.execute(
+            "SELECT * FROM approvals WHERE id = ?",
+            (approval_id,),
+        ).fetchone()
+        if not row:
+            return None
+
+        if row["status"] != "pending":
+            result = dict(row)
+            result["changed"] = False
+            return result
+
+        expires_dt = _parse_iso_utc(str(row["expires_at"]))
+        if now_dt >= expires_dt:
+            conn.execute(
+                "UPDATE approvals SET status = 'expired', decided_by = 'ttl_expired', "
+                "decided_at = ? WHERE id = ? AND status = 'pending'",
+                (now_iso, approval_id),
+            )
+            conn.execute(
+                "UPDATE tasks SET status = 'cancelled', worker_version = NULL, "
+                "error = COALESCE(error, 'Approval expired (fail-closed).'), updated_at = ? "
+                "WHERE id = ? AND status = 'awaiting_approval'",
+                (now_iso, row["task_id"]),
+            )
+            updated = conn.execute("SELECT * FROM approvals WHERE id = ?", (approval_id,)).fetchone()
+            assert updated is not None
+            result = dict(updated)
+            result["changed"] = False
+            return result
+
+        conn.execute(
+            "UPDATE approvals SET status = ?, decided_by = ?, decided_at = ? "
+            "WHERE id = ? AND status = 'pending'",
+            (normalized, actor, now_iso, approval_id),
+        )
+        if normalized == "approved":
+            conn.execute(
+                "UPDATE tasks SET status = 'pending', worker_version = NULL, updated_at = ? "
+                "WHERE id = ? AND status = 'awaiting_approval'",
+                (now_iso, row["task_id"]),
+            )
+        else:
+            conn.execute(
+                "UPDATE tasks SET status = 'cancelled', worker_version = NULL, "
+                "error = COALESCE(error, 'Approval denied by user.'), updated_at = ? "
+                "WHERE id = ? AND status = 'awaiting_approval'",
+                (now_iso, row["task_id"]),
+            )
+        updated = conn.execute("SELECT * FROM approvals WHERE id = ?", (approval_id,)).fetchone()
+        assert updated is not None
+        result = dict(updated)
+        result["changed"] = True
+        return result
+
+
+def expire_stale_approvals(*, now: datetime | str | None = None) -> int:
+    """Fail-closed: expire overdue pending approvals and cancel awaiting_approval tasks."""
+    now_dt = _now_dt(now)
+    now_iso = now_dt.isoformat()
+    expired_count = 0
+
+    with _transaction(immediate=True) as conn:
+        pending_rows = conn.execute(
+            "SELECT id, task_id, expires_at FROM approvals WHERE status = 'pending'"
+        ).fetchall()
+        for row in pending_rows:
+            if now_dt >= _parse_iso_utc(str(row["expires_at"])):
+                cur = conn.execute(
+                    "UPDATE approvals SET status = 'expired', decided_by = 'ttl_expired', "
+                    "decided_at = ? WHERE id = ? AND status = 'pending'",
+                    (now_iso, row["id"]),
+                )
+                if cur.rowcount > 0:
+                    expired_count += 1
+                    conn.execute(
+                        "UPDATE tasks SET status = 'cancelled', worker_version = NULL, "
+                        "error = COALESCE(error, 'Approval expired (fail-closed).'), "
+                        "updated_at = ? WHERE id = ? AND status = 'awaiting_approval'",
+                        (now_iso, row["task_id"]),
+                    )
+    return expired_count
 
 
 def upsert_channel(
