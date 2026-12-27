@@ -379,10 +379,11 @@ class TestGuardrails(unittest.TestCase):
             reparse_attr = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
 
             real_lstat = os.lstat
+            resolved_ws = os.fspath(ws.resolve())
 
             def fake_reparse_lstat(path: os.PathLike[str] | str, *args: object, **kwargs: object) -> object:
                 st = real_lstat(path)
-                if Path(path).name == "workspace":
+                if os.path.basename(os.fspath(path)) == "workspace":
                     class _FakeStat:
                         st_mode = st.st_mode
                         st_dev = st.st_dev
@@ -403,7 +404,7 @@ class TestGuardrails(unittest.TestCase):
                 with guardrails.BoundDir.open(ws, boundary=ws) as bound:
                     def fake_drift_lstat(path: os.PathLike[str] | str, *args: object, **kwargs: object) -> object:
                         st = real_lstat(path)
-                        if Path(path) == ws.resolve():
+                        if os.fspath(path) == resolved_ws:
                             class _DriftStat:
                                 st_mode = st.st_mode
                                 st_dev = st.st_dev + 99
