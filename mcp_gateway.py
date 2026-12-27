@@ -23,12 +23,18 @@ def enqueue_task(
     model: str = "",
     effort: str = "",
     conversation_id: str = "",
+    output_mode: str = "",
 ) -> dict:
     """Enqueue a new task into the queue.
 
     `model` accepts 'auto' (Smart Router), short aliases (hydrogen, helium, carbon,
     neon, orchestrator, sonnet, opus), or any full `agy` model ID.
+    `output_mode` accepts 'terse' (default on worker), 'verbose', or '' (worker default).
     """
+    normalized_output_mode = output_mode.strip().lower() or None
+    if normalized_output_mode is not None and normalized_output_mode not in ("terse", "verbose"):
+        return {"error": "output_mode must be 'terse' or 'verbose'"}
+
     guardrail_cfg = guardrails.GuardrailConfig.from_env()
     verdict = guardrails.check_prompt_guardrails(
         prompt,
@@ -53,6 +59,7 @@ def enqueue_task(
         effort=effort.strip() or None,
         conversation_id=conversation_id.strip() or None,
         source="mcp",
+        output_mode=normalized_output_mode,
     )
     return {"task_id": task_id, "status": "pending"}
 

@@ -26,7 +26,31 @@ import router
 MAX_ARG_PROMPT_LEN = 20_000
 POLL_WAIT_SLICE_SEC = 0.2
 SUCCESS_STATUSES = {"", "SUCCESS", "OK", "COMPLETED"}
+VALID_OUTPUT_MODES: tuple[str, ...] = ("terse", "verbose")
+TERSE_OUTPUT_INSTRUCTION = (
+    "[Output instructions: Reply in at most 5-6 concise lines with the key outcome/summary. "
+    "Write lengthy technical details, implementation notes, or breakdowns into README.md "
+    "in the current working directory.]"
+)
 _POPEN_CLS = subprocess.Popen
+
+
+def apply_output_mode(
+    prompt: str,
+    task_output_mode: str | None,
+    default_mode: str = "terse",
+) -> tuple[str, str]:
+    candidate = (task_output_mode or "").strip().lower()
+    if candidate in VALID_OUTPUT_MODES:
+        mode = candidate
+    elif default_mode in VALID_OUTPUT_MODES:
+        mode = default_mode
+    else:
+        mode = "terse"
+
+    if mode == "terse":
+        return f"{TERSE_OUTPUT_INSTRUCTION}\n\n{prompt}", "terse"
+    return prompt, "verbose"
 
 
 @dataclass(frozen=True)
@@ -48,6 +72,7 @@ class WorkerConfig:
     guardrails_enabled: bool = True
     strict_sandbox: bool = True
     required_user: str | None = None
+    output_mode: str = "terse"
     check_security: bool = False
     once: bool = False
 
@@ -281,6 +306,19 @@ def _read_stdout(
             pass
 
 
+def _write_stdin(stream: TextIO, text: str) -> None:
+    try:
+        stream.write(text)
+        stream.flush()
+    except (OSError, ValueError):
+        pass
+    finally:
+        try:
+            stream.close()
+        except (OSError, ValueError):
+            pass
+
+
 def _read_stderr(stream: TextIO, lines: list[str]) -> None:
     try:
         for raw_line in stream:
@@ -337,12 +375,17 @@ def run_task_with_agy(
             elapsed_sec=time.monotonic() - started,
         )
 
+    effective_prompt, _ = apply_output_mode(
+        prompt,
+        task.get("output_mode"),
+        default_mode=config.output_mode,
+    )
     task_model = (resolved_model or "").strip() or (task.get("model") or "").strip() or None
     task_effort = (task.get("effort") or "").strip() or None
     task_conv = (task.get("conversation_id") or "").strip() or None
     cmd, stdin_text = build_agy_command(
         resolved_bin,
-        prompt,
+        effective_prompt,
         config,
         task_model=task_model,
         task_effort=task_effort,
@@ -372,16 +415,14 @@ def run_task_with_agy(
             elapsed_sec=time.monotonic() - started,
         )
 
+    stdin_thread: threading.Thread | None = None
     if stdin_text is not None and proc.stdin is not None:
-        try:
-            proc.stdin.write(stdin_text)
-        except OSError:
-            pass
-        finally:
-            try:
-                proc.stdin.close()
-            except OSError:
-                pass
+        stdin_thread = threading.Thread(
+            target=_write_stdin,
+            args=(proc.stdin, stdin_text),
+            daemon=True,
+        )
+        stdin_thread.start()
 
     stdout_lines: list[str] = []
     stderr_lines: list[str] = []
@@ -447,6 +488,8 @@ def run_task_with_agy(
         terminate_process_tree(proc)
         raise
     finally:
+        if stdin_thread is not None:
+            stdin_thread.join(timeout=2.0)
         stdout_thread.join(timeout=2.0)
         stderr_thread.join(timeout=2.0)
 
@@ -635,6 +678,15 @@ def parse_args(argv: list[str] | None = None) -> WorkerConfig:
         default=(os.environ.get("WORKER_REQUIRED_USER") or "").strip() or None,
         help="Refuse to start unless running as this OS user account (env: WORKER_REQUIRED_USER).",
     )
+    output_mode_env = (os.environ.get("OUTPUT_MODE") or "terse").strip().lower()
+    if output_mode_env not in VALID_OUTPUT_MODES:
+        output_mode_env = "terse"
+    parser.add_argument(
+        "--output-mode",
+        choices=VALID_OUTPUT_MODES,
+        default=output_mode_env,
+        help="Default response verbosity ('terse' limits chat replies to 5-6 lines and puts details in README.md; env: OUTPUT_MODE).",
+    )
     parser.add_argument(
         "--check-security",
         action="store_true",
@@ -665,6 +717,7 @@ def parse_args(argv: list[str] | None = None) -> WorkerConfig:
         guardrails_enabled=bool(ns.guardrails),
         strict_sandbox=bool(ns.strict_sandbox),
         required_user=(ns.require_os_user or "").strip() or None,
+        output_mode=ns.output_mode,
         check_security=bool(ns.check_security),
         once=ns.once,
     )
@@ -791,7 +844,7 @@ def main(argv: list[str] | None = None) -> int:
         f"smart_router={router_cfg.enabled} | llm_fallback={router_cfg.llm_fallback} | "
         f"workspace_root={config.workspace_root or '<unrestricted>'} | "
         f"sandbox={config.sandbox} | strict_sandbox={config.strict_sandbox} | "
-        f"guardrails={config.guardrails_enabled} | "
+        f"guardrails={config.guardrails_enabled} | output_mode={config.output_mode} | "
         f"timeout={config.timeout}s | poll={config.poll_interval}s | "
         f"shared_server={config.use_shared_server}"
     )

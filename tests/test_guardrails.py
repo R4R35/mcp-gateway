@@ -1,4 +1,5 @@
 import os
+import stat
 import tempfile
 import unittest
 from pathlib import Path
@@ -249,6 +250,242 @@ class TestGuardrails(unittest.TestCase):
             with self.subTest(prompt=prompt):
                 verdict = guardrails.check_prompt_guardrails(prompt, enabled=True)
                 self.assertFalse(verdict.allowed, f"Expected blocked: {prompt!r}")
+
+    def test_sanitize_filename(self) -> None:
+        self.assertEqual(guardrails.sanitize_filename("../../etc/passwd"), "passwd")
+        self.assertEqual(guardrails.sanitize_filename(r"C:\Windows\evil.txt"), "evil.txt")
+        self.assertEqual(guardrails.sanitize_filename(".env"), "env")
+        self.assertEqual(guardrails.sanitize_filename("CON.txt"), "_CON.txt")
+        self.assertEqual(guardrails.sanitize_filename("nul"), "_nul")
+        sanitized = guardrails.sanitize_filename("bad<>:name?.txt")
+        self.assertTrue(sanitized.endswith(".txt"))
+        for bad_char in "<>:?*":
+            self.assertNotIn(bad_char, sanitized)
+        for empty in ("", "...", "///", "   "):
+            with self.subTest(empty=empty):
+                self.assertEqual(guardrails.sanitize_filename(empty), "attachment")
+        # Empty sanitized stem preserves valid suffix.
+        self.assertEqual(guardrails.sanitize_filename("报告.pdf"), "attachment.pdf")
+        self.assertEqual(guardrails.sanitize_filename("!!!.txt"), "attachment.txt")
+        self.assertEqual(guardrails.sanitize_filename("报告.pdf", max_len=10), "attach.pdf")
+        # Windows reserved device names before the first dot are prefixed.
+        self.assertEqual(guardrails.sanitize_filename("CON.notes.txt"), "_CON.notes.txt")
+        self.assertEqual(guardrails.sanitize_filename("NUL.backup.csv"), "_NUL.backup.csv")
+        self.assertEqual(guardrails.sanitize_filename("com1.tar.gz"), "_com1.tar.gz")
+        self.assertEqual(guardrails.sanitize_filename("report.notes.txt"), "report.notes.txt")
+        long_name = "a" * 200 + ".md"
+        truncated = guardrails.sanitize_filename(long_name, max_len=40)
+        self.assertLessEqual(len(truncated), 40)
+        self.assertTrue(truncated.endswith(".md"))
+
+    def test_ensure_project_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            gw = base / "mcp-gateway"
+            ws = base / "workspace"
+            gw.mkdir()
+            ws.mkdir()
+
+            proj, err = guardrails.ensure_project_dir(ws, "flappy-bird", gateway_dir=gw)
+            self.assertIsNone(err)
+            assert proj is not None
+            self.assertEqual(proj, (ws / "flappy-bird").resolve())
+            self.assertTrue((proj / "inbox").is_dir())
+            readme = proj / "README.md"
+            self.assertTrue(readme.is_file())
+            self.assertEqual(readme.read_text(encoding="utf-8"), "")
+
+            # Re-running must not overwrite an existing README.md.
+            readme.write_text("# Keep me\n", encoding="utf-8")
+            proj2, err2 = guardrails.ensure_project_dir(ws, "flappy-bird", gateway_dir=gw)
+            self.assertIsNone(err2)
+            self.assertEqual(proj2, proj)
+            self.assertEqual(readme.read_text(encoding="utf-8"), "# Keep me\n")
+
+            # Invalid, traversal, and Windows reserved slugs rejected.
+            for bad_slug in ("", "..", "../escape", "a/b", r"a\b", "has space", "CON", ".hidden"):
+                with self.subTest(bad_slug=bad_slug):
+                    p_bad, e_bad = guardrails.ensure_project_dir(ws, bad_slug, gateway_dir=gw)
+                    self.assertIsNone(p_bad)
+                    self.assertIsNotNone(e_bad)
+
+            # Missing workspace_root or overlapping gateway_dir fails closed.
+            p_miss, e_miss = guardrails.ensure_project_dir(base / "missing", "demo")
+            self.assertIsNone(p_miss)
+            self.assertIsNotNone(e_miss)
+            p_gw, e_gw = guardrails.ensure_project_dir(gw, "demo", gateway_dir=gw)
+            self.assertIsNone(p_gw)
+            self.assertIsNotNone(e_gw)
+
+            # Symlink escape check (real symlink or fallback resolve mock on Windows).
+            outside = base / "outside"
+            outside.mkdir()
+            escape_slug = "escape-link"
+            escape_path = ws / escape_slug
+            try:
+                os.symlink(outside, escape_path, target_is_directory=True)
+                p_esc, e_esc = guardrails.ensure_project_dir(ws, escape_slug, gateway_dir=gw)
+                self.assertIsNone(p_esc)
+                self.assertIsNotNone(e_esc)
+            except (OSError, NotImplementedError):
+                orig_resolve = Path.resolve
+
+                def fake_resolve(self_path: Path, strict: bool = False) -> Path:
+                    if self_path.name == escape_slug:
+                        return orig_resolve(outside, strict=strict)
+                    return orig_resolve(self_path, strict=strict)
+
+                with patch.object(Path, "resolve", fake_resolve):
+                    p_esc, e_esc = guardrails.ensure_project_dir(ws, escape_slug, gateway_dir=gw)
+                self.assertIsNone(p_esc)
+                self.assertIsNotNone(e_esc)
+
+    def test_ensure_project_dir_rejects_readme_dir_and_uses_exclusive_create(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            gw = base / "mcp-gateway"
+            ws = base / "workspace"
+            gw.mkdir()
+            ws.mkdir()
+
+            # Existing README.md as a directory must be rejected.
+            bad_proj = ws / "readme-is-dir"
+            (bad_proj / "README.md").mkdir(parents=True)
+            p_dir, e_dir = guardrails.ensure_project_dir(ws, "readme-is-dir", gateway_dir=gw)
+            self.assertIsNone(p_dir)
+            self.assertIsNotNone(e_dir)
+
+            # Exclusive creation must never call Path.write_text (no truncation race).
+            with patch.object(Path, "write_text", side_effect=AssertionError("write_text used")):
+                p_ok, e_ok = guardrails.ensure_project_dir(ws, "exclusive-proj", gateway_dir=gw)
+            self.assertIsNone(e_ok)
+            self.assertIsNotNone(p_ok)
+            assert p_ok is not None
+            self.assertEqual((p_ok / "README.md").read_text(encoding="utf-8"), "")
+
+            # Existing regular README.md preserved even if os.open reports FileExistsError.
+            existing = p_ok / "README.md"
+            existing.write_text("# Concurrent writer\n", encoding="utf-8")
+            p_keep, e_keep = guardrails.ensure_project_dir(ws, "exclusive-proj", gateway_dir=gw)
+            self.assertIsNone(e_keep)
+            self.assertEqual(p_keep, p_ok)
+            self.assertEqual(existing.read_text(encoding="utf-8"), "# Concurrent writer\n")
+
+    def test_bound_dir_rejects_reparse_and_identity_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            ws = base / "workspace"
+            ws.mkdir()
+            reparse_attr = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+
+            real_lstat = os.lstat
+
+            def fake_reparse_lstat(path: os.PathLike[str] | str, *args: object, **kwargs: object) -> object:
+                st = real_lstat(path)
+                if Path(path).name == "workspace":
+                    class _FakeStat:
+                        st_mode = st.st_mode
+                        st_dev = st.st_dev
+                        st_ino = st.st_ino
+                        st_file_attributes = getattr(st, "st_file_attributes", 0) | reparse_attr
+                    return _FakeStat()
+                return st
+
+            with (
+                patch.object(guardrails, "_supports_dir_fd", return_value=False),
+                patch.object(guardrails.os, "lstat", side_effect=fake_reparse_lstat),
+            ):
+                with self.assertRaises(OSError):
+                    guardrails.BoundDir.open(ws, boundary=ws)
+
+            # Identity drift after open must fail before creating subdir or file.
+            with patch.object(guardrails, "_supports_dir_fd", return_value=False):
+                with guardrails.BoundDir.open(ws, boundary=ws) as bound:
+                    def fake_drift_lstat(path: os.PathLike[str] | str, *args: object, **kwargs: object) -> object:
+                        st = real_lstat(path)
+                        if Path(path) == ws.resolve():
+                            class _DriftStat:
+                                st_mode = st.st_mode
+                                st_dev = st.st_dev + 99
+                                st_ino = st.st_ino + 99
+                                st_file_attributes = getattr(st, "st_file_attributes", 0)
+                            return _DriftStat()
+                        return st
+
+                    with patch.object(guardrails.os, "lstat", side_effect=fake_drift_lstat):
+                        with self.assertRaises(OSError):
+                            bound.ensure_subdir("child")
+                        with self.assertRaises(OSError):
+                            bound.open_exclusive_binary("note.txt")
+
+    def test_bound_dir_posix_dir_fd_and_nofollow_contract(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td) / "workspace"
+            ws.mkdir()
+
+            opened: list[tuple[str, int, int | None]] = []
+            mkdirs: list[tuple[str, int | None]] = []
+            unlinks: list[tuple[str, int | None]] = []
+            closed: list[int] = []
+            next_fd = {"v": 100}
+
+            def alloc_fd() -> int:
+                fd = next_fd["v"]
+                next_fd["v"] += 1
+                return fd
+
+            def fake_open(path: str, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+                opened.append((os.fspath(path), flags, dir_fd))
+                return alloc_fd()
+
+            def fake_fstat(fd: int) -> object:
+                class _St:
+                    st_mode = stat.S_IFDIR | 0o755
+                    st_dev = 1
+                    st_ino = fd
+                    st_file_attributes = 0
+                return _St()
+
+            def fake_mkdir(path: str, mode: int = 0o777, *, dir_fd: int | None = None) -> None:
+                mkdirs.append((os.fspath(path), dir_fd))
+
+            def fake_unlink(path: str, *, dir_fd: int | None = None) -> None:
+                unlinks.append((os.fspath(path), dir_fd))
+
+            def fake_close(fd: int) -> None:
+                closed.append(fd)
+
+            fake_nofollow = 0x20000
+            fake_directory = 0x10000
+            with (
+                patch.object(guardrails, "_supports_dir_fd", return_value=True),
+                patch.object(guardrails.os, "O_NOFOLLOW", fake_nofollow, create=True),
+                patch.object(guardrails.os, "O_DIRECTORY", fake_directory, create=True),
+                patch.object(guardrails.os, "open", side_effect=fake_open),
+                patch.object(guardrails.os, "fstat", side_effect=fake_fstat),
+                patch.object(guardrails.os, "mkdir", side_effect=fake_mkdir),
+                patch.object(guardrails.os, "unlink", side_effect=fake_unlink),
+                patch.object(guardrails.os, "close", side_effect=fake_close),
+            ):
+                proj, err = guardrails.ensure_project_dir(ws, "posix-demo")
+
+            self.assertIsNone(err)
+            self.assertIsNotNone(proj)
+            # Root opened with O_DIRECTORY | O_NOFOLLOW.
+            self.assertTrue(opened[0][1] & fake_directory)
+            self.assertTrue(opened[0][1] & fake_nofollow)
+            # Project dir created relative to root fd (100), inbox relative to project fd (101).
+            self.assertEqual(mkdirs, [("posix-demo", 100), ("inbox", 101)])
+            # README.md opened with O_CREAT | O_EXCL | O_NOFOLLOW relative to project fd (101).
+            readme_call = [c for c in opened if c[0] == "README.md"][0]
+            self.assertEqual(readme_call[2], 101)
+            self.assertTrue(readme_call[1] & os.O_CREAT)
+            self.assertTrue(readme_call[1] & os.O_EXCL)
+            self.assertTrue(readme_call[1] & fake_nofollow)
+            self.assertIn(100, closed)
+            self.assertIn(101, closed)
+            self.assertIn(102, closed)
+            self.assertIn(103, closed)
 
 
 if __name__ == "__main__":

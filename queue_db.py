@@ -37,6 +37,7 @@ OPTIONAL_COLUMNS: tuple[tuple[str, str], ...] = (
     ("source", "TEXT"),
     ("routed_model", "TEXT"),
     ("route_reason", "TEXT"),
+    ("output_mode", "TEXT"),
 )
 
 
@@ -58,7 +59,8 @@ def init_db() -> None:
                 tokens_used INTEGER,
                 source TEXT,
                 routed_model TEXT,
-                route_reason TEXT
+                route_reason TEXT,
+                output_mode TEXT
             )
         """)
         existing_cols = {
@@ -81,15 +83,16 @@ def enqueue(
     effort: str | None = None,
     conversation_id: str | None = None,
     source: str | None = None,
+    output_mode: str | None = None,
 ) -> int:
     now = _now()
     with _transaction() as conn:
         cur = conn.execute(
             "INSERT INTO tasks ("
             "prompt, workdir, status, created_at, updated_at, "
-            "model, effort, conversation_id, source"
-            ") VALUES (?, ?, 'pending', ?, ?, ?, ?, ?, ?)",
-            (prompt, workdir, now, now, model, effort, conversation_id, source),
+            "model, effort, conversation_id, source, output_mode"
+            ") VALUES (?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?)",
+            (prompt, workdir, now, now, model, effort, conversation_id, source, output_mode),
         )
         return int(cur.lastrowid)
 

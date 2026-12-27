@@ -2,9 +2,11 @@ import ctypes
 import getpass
 import os
 import re
+import stat
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import BinaryIO
 
 SENSITIVE_ENV_EXACT = frozenset({"QUEUE_DB_PATH"})
 SENSITIVE_ENV_PREFIXES = (
@@ -292,6 +294,497 @@ def is_elevated_process() -> bool:
         except Exception:
             return False
     return False
+
+
+_WINDOWS_RESERVED_NAMES = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
+_PROJECT_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+_UNSAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_VALID_SUFFIX_RE = re.compile(r"^\.[A-Za-z0-9]{1,15}$")
+
+
+_FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+_FILE_ATTRIBUTE_DIRECTORY = 0x0010
+_WIN_FILE_READ_ATTRIBUTES = 0x0080
+_WIN_FILE_SHARE_READ = 0x0001
+_WIN_FILE_SHARE_WRITE = 0x0002
+_WIN_FILE_SHARE_DELETE = 0x0004
+_WIN_OPEN_EXISTING = 3
+_WIN_FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
+_WIN_FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
+_WIN_ERROR_SHARING_VIOLATION = 32
+
+
+def _supports_dir_fd() -> bool:
+    return all(
+        fn in os.supports_dir_fd for fn in (os.open, os.mkdir, os.unlink, os.stat)
+    )
+
+
+def _is_reparse_or_symlink_stat(st: os.stat_result) -> bool:
+    return stat.S_ISLNK(st.st_mode) or bool(
+        getattr(st, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
+def _validate_component_name(name: str) -> None:
+    if (
+        not name
+        or name in {".", ".."}
+        or "/" in name
+        or "\\" in name
+        or "\x00" in name
+    ):
+        raise OSError(f"Invalid path component: {name!r}")
+
+
+def _open_win_dir_handle(path: Path) -> int | None:
+    """Open a non-reparse directory handle on Windows to pin identity against swaps."""
+    if os.name != "nt":
+        return None
+    from ctypes import wintypes
+
+    class _BY_HANDLE_FILE_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("dwFileAttributes", wintypes.DWORD),
+            ("ftCreationTime", wintypes.FILETIME),
+            ("ftLastAccessTime", wintypes.FILETIME),
+            ("ftLastWriteTime", wintypes.FILETIME),
+            ("dwVolumeSerialNumber", wintypes.DWORD),
+            ("nFileSizeHigh", wintypes.DWORD),
+            ("nFileSizeLow", wintypes.DWORD),
+            ("nNumberOfLinks", wintypes.DWORD),
+            ("nFileIndexHigh", wintypes.DWORD),
+            ("nFileIndexLow", wintypes.DWORD),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    kernel32.GetFileInformationByHandle.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(_BY_HANDLE_FILE_INFORMATION),
+    ]
+    kernel32.GetFileInformationByHandle.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    invalid_handle = ctypes.c_void_p(-1).value
+    flags = _WIN_FILE_FLAG_BACKUP_SEMANTICS | _WIN_FILE_FLAG_OPEN_REPARSE_POINT
+    path_str = os.fspath(path)
+
+    handle = kernel32.CreateFileW(
+        path_str,
+        _WIN_FILE_READ_ATTRIBUTES,
+        _WIN_FILE_SHARE_READ | _WIN_FILE_SHARE_WRITE,
+        None,
+        _WIN_OPEN_EXISTING,
+        flags,
+        None,
+    )
+    if handle == invalid_handle or handle is None:
+        err = ctypes.get_last_error()
+        if err == _WIN_ERROR_SHARING_VIOLATION:
+            handle = kernel32.CreateFileW(
+                path_str,
+                _WIN_FILE_READ_ATTRIBUTES,
+                _WIN_FILE_SHARE_READ | _WIN_FILE_SHARE_WRITE | _WIN_FILE_SHARE_DELETE,
+                None,
+                _WIN_OPEN_EXISTING,
+                flags,
+                None,
+            )
+    if handle == invalid_handle or handle is None:
+        err = ctypes.get_last_error()
+        raise OSError(err, f"Failed to open directory handle for {path_str}")
+
+    info = _BY_HANDLE_FILE_INFORMATION()
+    if not kernel32.GetFileInformationByHandle(handle, ctypes.byref(info)):
+        err = ctypes.get_last_error()
+        kernel32.CloseHandle(handle)
+        raise OSError(err, f"Failed to inspect directory handle for {path_str}")
+
+    attrs = int(info.dwFileAttributes)
+    if attrs & _FILE_ATTRIBUTE_REPARSE_POINT:
+        kernel32.CloseHandle(handle)
+        raise OSError(f"Directory cannot be a symlink or reparse point: {path_str}")
+    if not (attrs & _FILE_ATTRIBUTE_DIRECTORY):
+        kernel32.CloseHandle(handle)
+        raise OSError(f"Path is not a directory: {path_str}")
+
+    return int(handle)
+
+
+def _close_win_handle(handle: int) -> None:
+    if os.name != "nt":
+        return
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    kernel32.CloseHandle(wintypes.HANDLE(handle))
+
+
+class BoundDir:
+    """Directory handle bound to a validated identity to prevent path/symlink swaps."""
+
+    def __init__(
+        self,
+        path: Path,
+        *,
+        boundary: Path,
+        identity: tuple[int, int],
+        fd: int | None = None,
+        win_handle: int | None = None,
+    ) -> None:
+        self.path = path
+        self._boundary = boundary
+        self._identity = identity
+        self._fd = fd
+        self._win_handle = win_handle
+        self._closed = False
+
+    def __enter__(self) -> "BoundDir":
+        return self
+
+    def __exit__(self, _exc_type: object, _exc: object, _tb: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self._fd is not None:
+            fd = self._fd
+            self._fd = None
+            os.close(fd)
+        if self._win_handle is not None:
+            handle = self._win_handle
+            self._win_handle = None
+            _close_win_handle(handle)
+
+    @classmethod
+    def open(cls, path: Path, *, boundary: Path | None = None) -> "BoundDir":
+        raw_path = Path(path)
+        st = os.lstat(raw_path)
+        if _is_reparse_or_symlink_stat(st):
+            raise OSError(f"Directory cannot be a symlink or reparse point: {raw_path}")
+        if not stat.S_ISDIR(st.st_mode):
+            raise OSError(f"Path is not a directory: {raw_path}")
+
+        resolved_path = raw_path.resolve()
+        resolved_boundary = boundary.resolve() if boundary is not None else resolved_path
+        if not resolved_path.is_relative_to(resolved_boundary):
+            raise OSError(f"Directory escapes boundary: {raw_path}")
+
+        if _supports_dir_fd():
+            flags = (
+                os.O_RDONLY
+                | getattr(os, "O_DIRECTORY", 0)
+                | getattr(os, "O_NOFOLLOW", 0)
+            )
+            fd = os.open(os.fspath(resolved_path), flags)
+            try:
+                fst = os.fstat(fd)
+                if not stat.S_ISDIR(fst.st_mode):
+                    raise OSError(f"Path is not a directory: {resolved_path}")
+            except BaseException:
+                os.close(fd)
+                raise
+            return cls(
+                resolved_path,
+                boundary=resolved_boundary,
+                identity=(fst.st_dev, fst.st_ino),
+                fd=fd,
+            )
+
+        win_handle = _open_win_dir_handle(resolved_path)
+        try:
+            st_after = os.lstat(resolved_path)
+            if _is_reparse_or_symlink_stat(st_after):
+                raise OSError(
+                    f"Directory cannot be a symlink or reparse point: {resolved_path}"
+                )
+            if not stat.S_ISDIR(st_after.st_mode):
+                raise OSError(f"Path is not a directory: {resolved_path}")
+            if (st_after.st_dev, st_after.st_ino) != (st.st_dev, st.st_ino):
+                raise OSError(f"Directory changed while opening: {resolved_path}")
+        except BaseException:
+            if win_handle is not None:
+                _close_win_handle(win_handle)
+            raise
+        return cls(
+            resolved_path,
+            boundary=resolved_boundary,
+            identity=(st_after.st_dev, st_after.st_ino),
+            win_handle=win_handle,
+        )
+
+    def _verify_identity(self) -> None:
+        if self._closed:
+            raise OSError(f"Bound directory is closed: {self.path}")
+        st = os.lstat(self.path)
+        if _is_reparse_or_symlink_stat(st):
+            raise OSError(f"Directory cannot be a symlink or reparse point: {self.path}")
+        if not stat.S_ISDIR(st.st_mode):
+            raise OSError(f"Path is not a directory: {self.path}")
+        if (st.st_dev, st.st_ino) != self._identity:
+            raise OSError(f"Directory identity changed unexpectedly: {self.path}")
+        if not self.path.resolve().is_relative_to(self._boundary):
+            raise OSError(f"Directory escapes boundary: {self.path}")
+
+    def ensure_subdir(self, name: str) -> "BoundDir":
+        _validate_component_name(name)
+        if self._fd is not None:
+            try:
+                os.mkdir(name, dir_fd=self._fd)
+            except FileExistsError:
+                pass
+            flags = (
+                os.O_RDONLY
+                | getattr(os, "O_DIRECTORY", 0)
+                | getattr(os, "O_NOFOLLOW", 0)
+            )
+            child_fd = os.open(name, flags, dir_fd=self._fd)
+            try:
+                fst = os.fstat(child_fd)
+                if not stat.S_ISDIR(fst.st_mode):
+                    raise OSError(f"Subdirectory path is not a directory: {name}")
+            except BaseException:
+                os.close(child_fd)
+                raise
+            return BoundDir(
+                self.path / name,
+                boundary=self._boundary,
+                identity=(fst.st_dev, fst.st_ino),
+                fd=child_fd,
+            )
+
+        self._verify_identity()
+        child_path = self.path / name
+        try:
+            st_existing = os.lstat(child_path)
+        except FileNotFoundError:
+            st_existing = None
+        if st_existing is not None:
+            if _is_reparse_or_symlink_stat(st_existing):
+                raise OSError(f"Subdirectory cannot be a symlink or reparse point: {name}")
+            if not stat.S_ISDIR(st_existing.st_mode):
+                raise OSError(f"Subdirectory path is not a directory: {name}")
+        else:
+            try:
+                os.mkdir(child_path)
+            except FileExistsError:
+                pass
+
+        self._verify_identity()
+        child_bound = BoundDir.open(child_path, boundary=self._boundary)
+        if child_bound.path.parent != self.path.resolve():
+            child_bound.close()
+            raise OSError(f"Subdirectory escapes parent directory: {name}")
+        return child_bound
+
+    def open_exclusive_binary(self, name: str) -> BinaryIO:
+        _validate_component_name(name)
+        if self._fd is not None:
+            flags = (
+                os.O_WRONLY
+                | os.O_CREAT
+                | os.O_EXCL
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_BINARY", 0)
+            )
+            fd = os.open(name, flags, 0o600, dir_fd=self._fd)
+            try:
+                return os.fdopen(fd, "wb")
+            except BaseException:
+                os.close(fd)
+                try:
+                    os.unlink(name, dir_fd=self._fd)
+                except OSError:
+                    pass
+                raise
+
+        self._verify_identity()
+        target = self.path / name
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+        fd = os.open(os.fspath(target), flags, 0o600)
+        try:
+            self._verify_identity()
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode):
+                raise OSError(f"Created path is not a regular file: {name}")
+            return os.fdopen(fd, "wb")
+        except BaseException:
+            os.close(fd)
+            raise
+
+    def ensure_regular_file(self, name: str) -> None:
+        _validate_component_name(name)
+        if self._fd is not None:
+            flags = (
+                os.O_WRONLY
+                | os.O_CREAT
+                | os.O_EXCL
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_BINARY", 0)
+            )
+            try:
+                fd = os.open(name, flags, 0o600, dir_fd=self._fd)
+            except FileExistsError:
+                st = os.stat(name, dir_fd=self._fd, follow_symlinks=False)
+                if _is_reparse_or_symlink_stat(st):
+                    raise OSError(f"File cannot be a symlink or reparse point: {name}")
+                if not stat.S_ISREG(st.st_mode):
+                    raise OSError(f"Existing path is not a regular file: {name}")
+                return
+            os.close(fd)
+            return
+
+        self._verify_identity()
+        target = self.path / name
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+        try:
+            fd = os.open(os.fspath(target), flags, 0o600)
+        except FileExistsError:
+            self._verify_identity()
+            st = os.lstat(target)
+            if _is_reparse_or_symlink_stat(st):
+                raise OSError(f"File cannot be a symlink or reparse point: {name}")
+            if not stat.S_ISREG(st.st_mode):
+                raise OSError(f"Existing path is not a regular file: {name}")
+            return
+        try:
+            self._verify_identity()
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode):
+                raise OSError(f"Created path is not a regular file: {name}")
+        finally:
+            os.close(fd)
+
+    def unlink_file(self, name: str) -> None:
+        _validate_component_name(name)
+        if self._fd is not None:
+            try:
+                os.unlink(name, dir_fd=self._fd)
+            except FileNotFoundError:
+                pass
+            return
+
+        self._verify_identity()
+        target = self.path / name
+        try:
+            st = os.lstat(target)
+        except FileNotFoundError:
+            return
+        if _is_reparse_or_symlink_stat(st):
+            raise OSError(f"Refusing to unlink symlink or reparse point: {name}")
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"Refusing to unlink non-regular file: {name}")
+        try:
+            os.unlink(target)
+        except FileNotFoundError:
+            pass
+
+
+def sanitize_filename(
+    name: str,
+    *,
+    default: str = "attachment",
+    max_len: int = 120,
+) -> str:
+    """Return a safe single-component filename without traversal or reserved names."""
+    normalized = _CONTROL_CHARS_RE.sub("", (name or "").replace("\\", "/")).strip()
+    basename = normalized.rsplit("/", 1)[-1].lstrip(".")
+    if not basename:
+        return default
+
+    raw_stem = Path(basename).stem
+    raw_suffix = Path(basename).suffix
+    suffix = raw_suffix if _VALID_SUFFIX_RE.fullmatch(raw_suffix) else ""
+
+    stem = _UNSAFE_FILENAME_RE.sub("_", raw_stem).strip("._-")
+    stem = re.sub(r"_+", "_", stem)
+    if not stem:
+        stem = default
+
+    if stem.split(".", 1)[0].upper() in _WINDOWS_RESERVED_NAMES:
+        stem = f"_{stem}"
+
+    max_stem_len = max(1, max_len - len(suffix))
+    if len(stem) > max_stem_len:
+        stem = stem[:max_stem_len].rstrip("._-") or default[:max_stem_len]
+        if stem.split(".", 1)[0].upper() in _WINDOWS_RESERVED_NAMES:
+            stem = f"_{stem}"[:max_stem_len]
+
+    return f"{stem}{suffix}"
+
+
+def ensure_project_dir(
+    workspace_root: Path | str,
+    slug: str,
+    *,
+    gateway_dir: Path | None = None,
+    db_path: Path | None = None,
+) -> tuple[Path | None, str | None]:
+    """Create `<workspace_root>/<slug>/inbox/` and an empty `README.md` safely."""
+    if gateway_dir is not None or db_path is not None:
+        root, root_err = validate_workspace_root(
+            workspace_root,
+            gateway_dir=gateway_dir,
+            db_path=db_path,
+        )
+        if root_err or root is None:
+            return None, root_err or "Invalid WORKSPACE_ROOT."
+    else:
+        try:
+            root = Path(workspace_root).expanduser().resolve()
+        except OSError as exc:
+            return None, f"Invalid WORKSPACE_ROOT: {exc}"
+        if not root.is_dir():
+            return None, f"WORKSPACE_ROOT does not exist: {root}"
+
+    cleaned_slug = (slug or "").strip()
+    if (
+        not cleaned_slug
+        or not _PROJECT_SLUG_RE.fullmatch(cleaned_slug)
+        or cleaned_slug.upper() in _WINDOWS_RESERVED_NAMES
+    ):
+        return (
+            None,
+            "Invalid project slug. Use 1-64 characters matching [A-Za-z0-9][A-Za-z0-9_-]* "
+            "(no spaces, slashes, dots, or reserved Windows device names).",
+        )
+
+    try:
+        with BoundDir.open(root, boundary=root) as bound_root:
+            with bound_root.ensure_subdir(cleaned_slug) as bound_project:
+                if bound_project.path.resolve() == root:
+                    return None, f"Project path escapes WORKSPACE_ROOT: {cleaned_slug}"
+                with bound_project.ensure_subdir("inbox"):
+                    pass
+                bound_project.ensure_regular_file("README.md")
+                return bound_project.path.resolve(), None
+    except OSError as exc:
+        return None, f"Failed to prepare project directory: {exc}"
 
 
 def check_required_os_user(required_user: str | None) -> tuple[bool, str]:
