@@ -922,6 +922,141 @@ class TestDiscordBot(unittest.TestCase):
                     os.environ["QUEUE_DB_PATH"] = prev_db
                 queue_db.reload_db_path()
 
+    def test_approval_reaction_flow_auth_and_watcher_display(self) -> None:
+        self.assertEqual(discord_bot.classify_reaction_action("✅"), "approve")
+        self.assertEqual(discord_bot.classify_reaction_action("❌"), "deny")
+
+        prev_db = os.environ.get("QUEUE_DB_PATH")
+        with tempfile.TemporaryDirectory() as td:
+            os.environ["QUEUE_DB_PATH"] = str(Path(td) / "appr_bot.db")
+            queue_db.reload_db_path()
+            try:
+                queue_db.init_db()
+                queue_db.upsert_channel("500", name="appr")
+                bot = discord_bot.GatewayBot(
+                    discord_bot.BotConfig(
+                        token="dummy",
+                        allowed_user_ids=frozenset({100}),
+                    )
+                )
+                bot_user = SimpleNamespace(id=999)
+
+                # Prepare awaiting_approval task with a secret in requested_action.
+                secret = "ghp_" + "M" * 24
+                tid1 = queue_db.enqueue(
+                    "run pip install requests",
+                    workdir="/tmp/w",
+                    channel_id="500",
+                    output_mode="verbose",
+                    source="discord",
+                )
+                ap1 = queue_db.create_approval(
+                    tid1,
+                    risk_score=8,
+                    reason="Package installation",
+                    requested_action=f"pip install requests --token {secret}",
+                    ttl_seconds=600,
+                )
+                assert ap1 is not None
+                t1 = queue_db.get_task(tid1)
+                assert t1 is not None
+
+                msg_text = discord_bot.format_approval_message(t1, ap1)
+                self.assertIn("8/10", msg_text)
+                self.assertIn("Package installation", msg_text)
+                self.assertNotIn(secret, msg_text)
+                self.assertIn("[REDACTED]", msg_text)
+                self.assertIn("✅", msg_text)
+                self.assertIn("❌", msg_text)
+
+                status_msg = SimpleNamespace(
+                    id=701,
+                    content=msg_text,
+                    author=SimpleNamespace(id=999),
+                    edit=AsyncMock(),
+                    reply=AsyncMock(),
+                    add_reaction=AsyncMock(),
+                    remove_reaction=AsyncMock(),
+                )
+                ch_500 = SimpleNamespace(
+                    id=500,
+                    parent_id=None,
+                    fetch_message=AsyncMock(return_value=status_msg),
+                    send=AsyncMock(),
+                )
+                ch_400 = SimpleNamespace(
+                    id=400,
+                    parent_id=None,
+                    fetch_message=AsyncMock(return_value=status_msg),
+                    send=AsyncMock(),
+                )
+
+                def make_payload(user_id: int, channel_id: int, emoji: str) -> SimpleNamespace:
+                    return SimpleNamespace(
+                        user_id=user_id,
+                        channel_id=channel_id,
+                        message_id=701,
+                        emoji=emoji,
+                    )
+
+                with (
+                    patch.object(discord_bot.GatewayBot, "user", new_callable=PropertyMock, return_value=bot_user),
+                    patch.object(bot, "get_channel", side_effect=lambda cid: ch_500 if cid == 500 else ch_400),
+                    patch.object(bot, "_track_watcher", side_effect=lambda coro: coro.close()),
+                ):
+                    # Unauthorized user is strictly ignored.
+                    asyncio.run(bot.on_raw_reaction_add(make_payload(777, 500, "✅")))  # type: ignore[arg-type]
+                    asyncio.run(bot.on_raw_reaction_add(make_payload(777, 500, "❌")))  # type: ignore[arg-type]
+                    self.assertEqual(queue_db.get_task(tid1)["status"], "awaiting_approval")  # type: ignore[index]
+
+                    # Cross-channel reaction is strictly ignored.
+                    asyncio.run(bot.on_raw_reaction_add(make_payload(100, 400, "✅")))  # type: ignore[arg-type]
+                    self.assertEqual(queue_db.get_task(tid1)["status"], "awaiting_approval")  # type: ignore[index]
+
+                    # Authorized user approves -> task returns to pending preserving fields.
+                    asyncio.run(bot.on_raw_reaction_add(make_payload(100, 500, "✅")))  # type: ignore[arg-type]
+                    resumed = queue_db.get_task(tid1)
+                    assert resumed is not None
+                    self.assertEqual(resumed["status"], "pending")
+                    self.assertEqual(resumed["channel_id"], "500")
+                    self.assertEqual(resumed["workdir"], "/tmp/w")
+                    self.assertEqual(resumed["output_mode"], "verbose")
+                    self.assertTrue(queue_db.has_approved_approval(tid1))
+
+                    # Duplicate reaction after approval is a safe no-op.
+                    asyncio.run(bot.on_raw_reaction_add(make_payload(100, 500, "❌")))  # type: ignore[arg-type]
+                    self.assertEqual(queue_db.get_task(tid1)["status"], "pending")  # type: ignore[index]
+
+                    # Deny flow on a second task.
+                    tid2 = queue_db.enqueue("rm -rf ./tmp", channel_id="500", source="discord")
+                    queue_db.create_approval(
+                        tid2, risk_score=9, reason="recursive delete", requested_action="rm -rf ./tmp"
+                    )
+                    t2 = queue_db.get_task(tid2)
+                    assert t2 is not None
+                    deny_msg = SimpleNamespace(
+                        id=702,
+                        content=discord_bot.format_task_header(t2),
+                        author=SimpleNamespace(id=999),
+                        edit=AsyncMock(),
+                        reply=AsyncMock(),
+                        add_reaction=AsyncMock(),
+                        remove_reaction=AsyncMock(),
+                    )
+                    ch_500.fetch_message = AsyncMock(return_value=deny_msg)
+                    asyncio.run(
+                        bot.on_raw_reaction_add(
+                            SimpleNamespace(user_id=100, channel_id=500, message_id=702, emoji="❌")
+                        )  # type: ignore[arg-type]
+                    )
+                    self.assertEqual(queue_db.get_task(tid2)["status"], "cancelled")  # type: ignore[index]
+            finally:
+                if prev_db is None:
+                    os.environ.pop("QUEUE_DB_PATH", None)
+                else:
+                    os.environ["QUEUE_DB_PATH"] = prev_db
+                queue_db.reload_db_path()
+
 
 if __name__ == "__main__":
     unittest.main()

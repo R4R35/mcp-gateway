@@ -25,6 +25,7 @@ MAX_INLINE_RESULT = 6000
 STATUS_EMOJI: dict[str, str] = {
     "pending": "⏳",
     "running": "⚙️",
+    "awaiting_approval": "🔐",
     "cancelling": "🛑",
     "done": "✅",
     "failed": "❌",
@@ -33,8 +34,12 @@ STATUS_EMOJI: dict[str, str] = {
 
 AUTO_STOP_EMOJI = "🛑"
 AUTO_RETRY_EMOJI = "🔄"
+AUTO_APPROVE_EMOJI = "✅"
+AUTO_DENY_EMOJI = "❌"
 STOP_EMOJIS = frozenset({"🛑", "⛔"})
 RETRY_EMOJIS = frozenset({"🔄"})
+APPROVE_EMOJIS = frozenset({"✅"})
+DENY_EMOJIS = frozenset({"❌"})
 
 CURATED_MODELS: tuple[tuple[str, str], ...] = (
     ("auto", "Smart Router — auto-pick cheapest capable model"),
@@ -200,7 +205,38 @@ def classify_reaction_action(emoji: str) -> str | None:
         return "stop"
     if emoji in RETRY_EMOJIS:
         return "retry"
+    if emoji in APPROVE_EMOJIS:
+        return "approve"
+    if emoji in DENY_EMOJIS:
+        return "deny"
     return None
+
+
+def format_approval_message(task: dict, approval: dict | None) -> str:
+    header = format_task_header(task)
+    if not approval:
+        return f"{header}\n\nApproval required. React {AUTO_APPROVE_EMOJI} to approve or {AUTO_DENY_EMOJI} to deny."
+    active_secrets = tuple(
+        s for s in ((os.environ.get("DISCORD_BOT_TOKEN") or "").strip(),) if s
+    )
+    risk = approval.get("risk_score", "?")
+    reason = guardrails.redact_secrets(
+        str(approval.get("reason") or "High-impact action"),
+        extra_secrets=active_secrets,
+    )
+    action = guardrails.redact_secrets(
+        _preview(str(approval.get("requested_action") or ""), 300),
+        extra_secrets=active_secrets,
+    )
+    expires_at = str(approval.get("expires_at") or "unknown")
+    return (
+        f"{header}\n"
+        f"**Approval required** — Risk: **{risk}/10**\n"
+        f"• **Reason:** {reason}\n"
+        f"• **Action:** `{action}`\n"
+        f"• **Expires:** `{expires_at}`\n"
+        f"React {AUTO_APPROVE_EMOJI} to approve or {AUTO_DENY_EMOJI} to deny."
+    )
 
 
 def format_task_header(task: dict) -> str:
@@ -543,6 +579,7 @@ class GatewayBot(discord.Client):
         self.config = config
         self.tree = app_commands.CommandTree(self)
         self._watchers: set[asyncio.Task[None]] = set()
+        self._watched_task_ids: set[int] = set()
         self._synced = False
         self._register_commands()
 
@@ -614,6 +651,8 @@ class GatewayBot(discord.Client):
         status = task.get("status")
 
         await self._safe_remove_own_reaction(status_message, AUTO_STOP_EMOJI)
+        await self._safe_remove_own_reaction(status_message, AUTO_APPROVE_EMOJI)
+        await self._safe_remove_own_reaction(status_message, AUTO_DENY_EMOJI)
 
         if status == "done":
             body = (task.get("result") or "(empty response)").strip()
@@ -650,6 +689,7 @@ class GatewayBot(discord.Client):
     ) -> None:
         started = time.monotonic()
         last_status = "pending"
+        self._watched_task_ids.add(task_id)
 
         try:
             while True:
@@ -664,8 +704,23 @@ class GatewayBot(discord.Client):
                     return
 
                 if current != last_status:
+                    prev_status = last_status
                     last_status = current
-                    await status_message.edit(content=format_task_header(task))
+                    if current == "awaiting_approval":
+                        approval = await asyncio.to_thread(
+                            queue_db.get_pending_approval_for_task,
+                            task_id,
+                        )
+                        await status_message.edit(
+                            content=format_approval_message(task, approval)
+                        )
+                        await self._safe_add_reaction(status_message, AUTO_APPROVE_EMOJI)
+                        await self._safe_add_reaction(status_message, AUTO_DENY_EMOJI)
+                    else:
+                        if prev_status == "awaiting_approval":
+                            await self._safe_remove_own_reaction(status_message, AUTO_APPROVE_EMOJI)
+                            await self._safe_remove_own_reaction(status_message, AUTO_DENY_EMOJI)
+                        await status_message.edit(content=format_task_header(task))
 
                 if time.monotonic() - started >= self.config.wait_timeout:
                     await status_message.edit(
@@ -679,6 +734,8 @@ class GatewayBot(discord.Client):
                 await asyncio.sleep(self.config.poll_interval)
         except Exception as exc:
             log(f"watcher error for task #{task_id}: {exc}")
+        finally:
+            self._watched_task_ids.discard(task_id)
 
     def _register_commands(self) -> None:
         @self.tree.command(name="ask", description="Enqueue a prompt for the Antigravity worker.")
@@ -815,6 +872,17 @@ class GatewayBot(discord.Client):
                 )
                 return
 
+            if task.get("status") == "awaiting_approval":
+                approval = await asyncio.to_thread(
+                    queue_db.get_pending_approval_for_task,
+                    task_id,
+                )
+                await interaction.response.send_message(format_approval_message(task, approval))
+                status_msg = await interaction.original_response()
+                await self._safe_add_reaction(status_msg, AUTO_APPROVE_EMOJI)
+                await self._safe_add_reaction(status_msg, AUTO_DENY_EMOJI)
+                return
+
             await interaction.response.send_message(format_task_header(task))
             status_msg = await interaction.original_response()
             await self._deliver_final_task(status_msg, interaction.channel, task)
@@ -827,6 +895,7 @@ class GatewayBot(discord.Client):
         @app_commands.choices(
             status=[
                 app_commands.Choice(name="pending", value="pending"),
+                app_commands.Choice(name="awaiting_approval", value="awaiting_approval"),
                 app_commands.Choice(name="running", value="running"),
                 app_commands.Choice(name="cancelling", value="cancelling"),
                 app_commands.Choice(name="done", value="done"),
@@ -1335,6 +1404,51 @@ class GatewayBot(discord.Client):
 
         task_id = extract_task_id_from_message(message.content)
         if task_id is None:
+            return
+
+        if action in ("approve", "deny"):
+            orig = await asyncio.to_thread(queue_db.get_task, task_id)
+            if not orig:
+                return
+
+            orig_channel = str(orig.get("channel_id") or "").strip()
+            if orig_channel and str(payload.channel_id) != orig_channel:
+                return
+
+            pending = await asyncio.to_thread(queue_db.get_pending_approval_for_task, task_id)
+            if not pending:
+                return
+
+            decision = "approved" if action == "approve" else "denied"
+            resolved = await asyncio.to_thread(
+                queue_db.resolve_approval,
+                int(pending["id"]),
+                decision,
+                str(payload.user_id),
+            )
+            if not resolved:
+                return
+
+            await self._safe_remove_own_reaction(message, AUTO_APPROVE_EMOJI)
+            await self._safe_remove_own_reaction(message, AUTO_DENY_EMOJI)
+            updated = await asyncio.to_thread(queue_db.get_task, task_id)
+            if updated:
+                try:
+                    await message.edit(content=format_task_header(updated))
+                except discord.HTTPException:
+                    pass
+                if resolved.get("changed") and decision == "approved":
+                    log(
+                        f"approved task #{task_id} (approval #{pending['id']}) "
+                        f"by user={payload.user_id}"
+                    )
+                    if task_id not in self._watched_task_ids:
+                        self._track_watcher(self._watch_task(task_id, message, channel))
+                elif resolved.get("changed") and decision == "denied":
+                    log(
+                        f"denied task #{task_id} (approval #{pending['id']}) "
+                        f"by user={payload.user_id}"
+                    )
             return
 
         if action == "stop":

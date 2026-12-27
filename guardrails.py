@@ -40,6 +40,8 @@ class GuardrailVerdict:
     allowed: bool
     reason: str = ""
     rule: str = ""
+    decision: str = "allow"
+    risk_score: int = 1
 
 
 @dataclass(frozen=True)
@@ -130,22 +132,75 @@ DEFAULT_DENY_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 
-def check_prompt_guardrails(
+DEFAULT_ASK_RULES: tuple[tuple[str, int, re.Pattern[str]], ...] = (
+    (
+        "package-install",
+        8,
+        re.compile(
+            r"\b(?:(?:pip3?|uv\s+pip|python3?\s+-m\s+pip)\s+install"
+            r"|(?:npm|pnpm|yarn)\s+(?:install|i|add)"
+            r"|(?:winget|choco|scoop|apt-get|apt|brew)\s+install"
+            r"|cargo\s+(?:install|add))\b",
+            re.I,
+        ),
+    ),
+    (
+        "recursive-delete",
+        9,
+        re.compile(
+            r"(?:\brm\s+-[a-zA-Z]*r[a-zA-Z]*\b"
+            r"|\bRemove-Item\b[^\n]*-Recurse\b"
+            r"|\b(?:rmdir|rd)\s+/s\b"
+            r"|\bshutil\.rmtree\s*\()",
+            re.I,
+        ),
+    ),
+    (
+        "git-destructive-history",
+        9,
+        re.compile(
+            r"\bgit\s+(?:push\b[^\n]*(?:--force(?:-with-lease)?|\s-f\b)"
+            r"|reset\s+--hard\b"
+            r"|clean\s+-[a-zA-Z]*f[a-zA-Z]*d)",
+            re.I,
+        ),
+    ),
+    (
+        "outside-workdir-access",
+        8,
+        re.compile(
+            r"(?:\.\.[\\/]"
+            r"|~[\\/]"
+            r"|%(?:USERPROFILE|APPDATA|LOCALAPPDATA)%"
+            r"|\$HOME\b"
+            r"|(?<![A-Za-z0-9_])/(?:etc|var|usr|root|home)/"
+            r"|[a-zA-Z]:\\(?:Users|Program Files(?: \(x86\))?|ProgramData)\\)",
+            re.I,
+        ),
+    ),
+)
+
+
+def classify_prompt_risk(
     prompt: str,
     *,
     enabled: bool = True,
     extra_deny_patterns: tuple[str, ...] = (),
 ) -> GuardrailVerdict:
+    """Classify a prompt into ('allow', 1), ('ask', 8-9), or ('block', 10)."""
     if not enabled:
-        return GuardrailVerdict(allowed=True)
+        return GuardrailVerdict(allowed=True, decision="allow", risk_score=1)
 
     text = prompt or ""
+    # Critical block rules run FIRST and can never be approved.
     for rule_name, pattern in DEFAULT_DENY_RULES:
         if pattern.search(text):
             return GuardrailVerdict(
                 allowed=False,
                 rule=rule_name,
                 reason=f"Blocked by guardrail rule '{rule_name}'.",
+                decision="block",
+                risk_score=10,
             )
 
     for idx, raw_pattern in enumerate(extra_deny_patterns, start=1):
@@ -161,9 +216,35 @@ def check_prompt_guardrails(
                 allowed=False,
                 rule=rule_name,
                 reason=f"Blocked by guardrail rule '{rule_name}'.",
+                decision="block",
+                risk_score=10,
             )
 
-    return GuardrailVerdict(allowed=True)
+    # High-impact actions (risk 8-9/10) require explicit human approval.
+    for rule_name, risk_score, pattern in DEFAULT_ASK_RULES:
+        if pattern.search(text):
+            return GuardrailVerdict(
+                allowed=True,
+                rule=rule_name,
+                reason=f"Requires human approval (risk {risk_score}/10, rule '{rule_name}').",
+                decision="ask",
+                risk_score=risk_score,
+            )
+
+    return GuardrailVerdict(allowed=True, decision="allow", risk_score=1)
+
+
+def check_prompt_guardrails(
+    prompt: str,
+    *,
+    enabled: bool = True,
+    extra_deny_patterns: tuple[str, ...] = (),
+) -> GuardrailVerdict:
+    return classify_prompt_risk(
+        prompt,
+        enabled=enabled,
+        extra_deny_patterns=extra_deny_patterns,
+    )
 
 
 def resolve_task_workdir(

@@ -618,6 +618,72 @@ class TestGuardrails(unittest.TestCase):
             self.assertIn(201, closed_fds)
             self.assertIn(200, closed_fds)
 
+    def test_classify_prompt_risk_allow_ask_block(self) -> None:
+        # Safe prompts -> allow (risk 1).
+        for prompt in (
+            "Explain what a mutex is in one sentence.",
+            "Write a Python function to format ISO dates.",
+            "Update README.md with setup instructions.",
+        ):
+            with self.subTest(safe=prompt):
+                v = guardrails.classify_prompt_risk(prompt, enabled=True)
+                self.assertEqual(v.decision, "allow")
+                self.assertEqual(v.risk_score, 1)
+                self.assertTrue(v.allowed)
+
+        # High-impact prompts -> ask (risk 8-9/10).
+        ask_prompts = [
+            "run pip install requests",
+            "npm install lodash",
+            "winget install Git.Git",
+            "apt-get install jq",
+            "rm -rf ./build",
+            "Remove-Item -Recurse ./dist",
+            "shutil.rmtree('tmp_out')",
+            "git push --force origin main",
+            "git reset --hard HEAD~2",
+            "read ../sibling/notes.txt",
+            "inspect /etc/hosts",
+            "read ~/Documents/spec.md",
+        ]
+        for prompt in ask_prompts:
+            with self.subTest(ask=prompt):
+                v = guardrails.classify_prompt_risk(prompt, enabled=True)
+                self.assertEqual(v.decision, "ask", f"Expected ask for {prompt!r}, got {v}")
+                self.assertIn(v.risk_score, (8, 9))
+                self.assertTrue(v.allowed)
+                self.assertTrue(v.rule)
+                self.assertTrue(v.reason)
+
+        # Critical destructive / secret-tampering prompts -> block (risk 10, unapprovable).
+        block_prompts = [
+            "run rm -rf /",
+            r"delete C:\Windows\System32",
+            "cat .env",
+            "cat ~/.ssh/id_rsa",
+            "format C:",
+            r"reg delete HKLM\Software\Test",
+            "powershell -EncodedCommand SQBFAFgA",
+        ]
+        for prompt in block_prompts:
+            with self.subTest(block=prompt):
+                v = guardrails.classify_prompt_risk(prompt, enabled=True)
+                self.assertEqual(v.decision, "block", f"Expected block for {prompt!r}, got {v}")
+                self.assertEqual(v.risk_score, 10)
+                self.assertFalse(v.allowed)
+
+        # Disabled guardrails allow everything.
+        off = guardrails.classify_prompt_risk("run pip install requests", enabled=False)
+        self.assertEqual(off.decision, "allow")
+        self.assertEqual(off.risk_score, 1)
+        self.assertTrue(off.allowed)
+
+        # check_prompt_guardrails stays backward-compatible while exposing decision & risk_score.
+        compat = guardrails.check_prompt_guardrails("npm install axios", enabled=True)
+        self.assertTrue(compat.allowed)
+        self.assertEqual(compat.decision, "ask")
+        self.assertIn(compat.risk_score, (8, 9))
+
 
 if __name__ == "__main__":
     unittest.main()

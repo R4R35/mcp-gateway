@@ -263,7 +263,8 @@ All worker options can be passed as CLI flags or environment variables (in shell
 | `--output-mode` | `OUTPUT_MODE` | `terse` | Default response verbosity (`terse` instructs `agy` to reply in max 5–6 lines and write details into `README.md` in `workdir`; `verbose` sends the raw prompt). |
 | `--channel-memory-max-chars` | `CHANNEL_MEMORY_MAX_CHARS` | `2000` | Maximum characters of per-channel `[Memory]` injected into prompts and saved by `/compact`. |
 | `--skills-dir` | `SKILLS_DIR` | `<gateway_dir>/skills` | Directory containing safe Markdown skill files (`<name>.md`) loaded for configured channels (defaults to the `skills/` folder inside the `mcp-gateway` installation directory). |
-| `--guardrails` / `--no-guardrails` | `GUARDRAILS_PROMPT_CHECK` | on (`1`) | Enable first-layer regex safety check for destructive/tampering prompts. |
+| `--guardrails` / `--no-guardrails` | `GUARDRAILS_PROMPT_CHECK` | on (`1`) | Enable layered prompt risk classification (`allow`, `ask` for risk 8–9/10 requiring Discord approval, `block` for risk 10/10). |
+| `--approval-ttl-seconds` | `APPROVAL_TTL_SECONDS` | `600` | Seconds before pending human-in-the-loop approvals expire and fail closed (`cancelled`). |
 | `--skip-permissions` | `AGY_SKIP_PERMISSIONS` | off (`1` enables) | Pass `--dangerously-skip-permissions` to `agy`. |
 | `--use-shared-server` | `AGY_USE_SHARED_SERVER` | off (`1` enables) | Attach to the shared `agy` server instead of passing `--no-server`. |
 | `--recover-running` | `WORKER_RECOVER_RUNNING` | off (`1` enables) | Reset any tasks stuck in `running` back to `pending` on startup. |
@@ -280,7 +281,10 @@ See `.env.example` for all `DISCORD_*` variables.
 
 Do **not** rely on regex prompt filtering alone — an LLM can bypass text blocklists using obfuscated scripts, indirect prompt injection, or environment variables. `mcp-gateway` enforces **four layered defenses** so the boundary cannot be silently bypassed:
 
-1. **Layer 1 — Prompt guardrails (fast tripwire):** `guardrails.py` blocks obviously destructive or credential-reading patterns (`rm -rf /`, `Remove-Item -Recurse -Force`, `shutil.rmtree`, `System32`, `format C:`, `reg delete`, `icacls`, `Invoke-WebRequest`/`iex`, `curl | bash`, `powershell -EncodedCommand`, `cat .env` / `id_rsa`, `..\..\`) at enqueue time (MCP + Discord) and before `worker.py` spawns `agy`.
+1. **Layer 1 — Prompt guardrails & Human-in-the-Loop Approvals (v0.7):** `guardrails.classify_prompt_risk()` classifies prompts into `allow` (risk `1`), `ask` (risk `8–9/10`), or `block` (risk `10/10`, unapprovable).
+   - **`block` (never approvable):** destructive/credential-tampering actions (`rm -rf /`, `System32`, `format C:`, `reg delete`, `icacls`, `Invoke-WebRequest`/`iex`, `curl | bash`, `powershell -EncodedCommand`, `.env` / `id_rsa`, `..\..\`).
+   - **`ask` (requires Discord `✅`/`❌` approval, 0 `agy` tokens spent while waiting):** package installs (`pip install`, `npm install`, `winget`, `apt`), recursive deletes inside `WORKSPACE_ROOT`, `git push --force` / `git reset --hard`, and explicit outside-`workdir` paths.
+   - Only users in `DISCORD_ALLOWED_USER_IDS` can approve (`✅`) or deny (`❌`), and only in the task's originating channel. Unapproved requests expire after `APPROVAL_TTL_SECONDS` (default `600s`) and **fail closed** to `cancelled`.
 2. **Layer 2 — Strict `WORKSPACE_ROOT` containment + `agy --sandbox`:**
    - Rejects unsafe roots: drive/filesystem roots, the user home directory, the `mcp-gateway` repo folder (or its parent/children), and any folder containing `queue.db`.
    - Every task `workdir` is validated via `Path.resolve().is_relative_to(WORKSPACE_ROOT.resolve())` (blocks `..` traversal and symlink escapes).

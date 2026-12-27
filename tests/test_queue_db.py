@@ -3,6 +3,7 @@ import sqlite3
 import tempfile
 import time
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -704,6 +705,170 @@ class TestQueueDB(unittest.TestCase):
         assert claimed_ch is not None
         self.assertEqual(claimed_ch["id"], t_ch)
         self.assertEqual(claimed_ch["worker_version"], queue_db.QUEUE_PROTOCOL_VERSION)
+
+    def test_approvals_table_lifecycle_idempotency_redaction_and_ttl(self) -> None:
+        queue_db.init_db()
+        conn = queue_db.get_conn()
+        try:
+            cols = {
+                r["name"] for r in conn.execute("PRAGMA table_info(approvals)").fetchall()
+            }
+        finally:
+            conn.close()
+        self.assertEqual(
+            cols,
+            {
+                "id",
+                "task_id",
+                "risk_score",
+                "reason",
+                "requested_action",
+                "status",
+                "expires_at",
+                "decided_by",
+                "decided_at",
+                "created_at",
+            },
+        )
+
+        t0 = datetime(2026, 12, 27, 12, 0, 0, tzinfo=timezone.utc)
+        bot_tok = "discord_tok_approval_secret_777"
+        gh_tok = "ghp_" + "Q" * 24
+
+        # 1) Create approval redacts secrets before persisting, moves task to awaiting_approval, and is idempotent.
+        tid1 = queue_db.enqueue(
+            f"run pip install pkg --token {bot_tok}",
+            workdir="/tmp/proj",
+            channel_id="500",
+            output_mode="verbose",
+            source="discord",
+        )
+        c1 = queue_db.claim_next_task()
+        assert c1 is not None and c1["id"] == tid1
+        with patch.dict(os.environ, {"DISCORD_BOT_TOKEN": bot_tok}, clear=False):
+            ap1 = queue_db.create_approval(
+                tid1,
+                risk_score=8,
+                reason=f"Needs approval token={gh_tok}",
+                requested_action=f"pip install pkg {bot_tok}",
+                ttl_seconds=600,
+                now=t0,
+            )
+        assert ap1 is not None
+        self.assertEqual(ap1["status"], "pending")
+        self.assertEqual(ap1["risk_score"], 8)
+        for leak in (bot_tok, gh_tok):
+            self.assertNotIn(leak, ap1["reason"])
+            self.assertNotIn(leak, ap1["requested_action"])
+        self.assertIn("[REDACTED]", ap1["reason"])
+        self.assertIn("[REDACTED]", ap1["requested_action"])
+
+        t1_row = queue_db.get_task(tid1)
+        assert t1_row is not None
+        self.assertEqual(t1_row["status"], "awaiting_approval")
+        self.assertIsNone(t1_row["worker_version"])
+        self.assertEqual(queue_db.get_pending_approval_for_task(tid1)["id"], ap1["id"])  # type: ignore[index]
+        self.assertFalse(queue_db.has_approved_approval(tid1))
+
+        # Calling create_approval again is idempotent (same row, no duplicate).
+        ap1_dup = queue_db.create_approval(
+            tid1,
+            risk_score=8,
+            reason="dup",
+            requested_action="dup",
+            ttl_seconds=600,
+            now=t0 + timedelta(seconds=5),
+        )
+        assert ap1_dup is not None
+        self.assertEqual(ap1_dup["id"], ap1["id"])
+
+        # 2) Approve returns task to pending preserving channel_id, workdir, output_mode.
+        res_ok = queue_db.resolve_approval(
+            ap1["id"], "approved", "100", now=t0 + timedelta(seconds=30)
+        )
+        assert res_ok is not None
+        self.assertTrue(res_ok["changed"])
+        self.assertEqual(res_ok["status"], "approved")
+        self.assertTrue(queue_db.has_approved_approval(tid1))
+        self.assertIsNone(queue_db.get_pending_approval_for_task(tid1))
+        t1_resumed = queue_db.get_task(tid1)
+        assert t1_resumed is not None
+        self.assertEqual(t1_resumed["status"], "pending")
+        self.assertEqual(t1_resumed["channel_id"], "500")
+        self.assertEqual(t1_resumed["workdir"], "/tmp/proj")
+        self.assertEqual(t1_resumed["output_mode"], "verbose")
+
+        # Double-resolve is idempotent and does NOT overwrite decision or cancel task.
+        res_dup = queue_db.resolve_approval(
+            ap1["id"], "denied", "200", now=t0 + timedelta(seconds=40)
+        )
+        assert res_dup is not None
+        self.assertFalse(res_dup["changed"])
+        self.assertEqual(res_dup["status"], "approved")
+        self.assertEqual(res_dup["decided_by"], "100")
+        self.assertEqual(queue_db.get_task(tid1)["status"], "pending")  # type: ignore[index]
+
+        # 3) Deny transitions task to cancelled.
+        tid2 = queue_db.enqueue("rm -rf ./build", source="discord")
+        ap2 = queue_db.create_approval(
+            tid2, risk_score=9, reason="recursive delete", requested_action="rm -rf ./build", now=t0
+        )
+        assert ap2 is not None
+        res_deny = queue_db.resolve_approval(
+            ap2["id"], "denied", "100", now=t0 + timedelta(seconds=10)
+        )
+        assert res_deny is not None
+        self.assertTrue(res_deny["changed"])
+        self.assertEqual(res_deny["status"], "denied")
+        self.assertEqual(queue_db.get_task(tid2)["status"], "cancelled")  # type: ignore[index]
+        self.assertFalse(queue_db.has_approved_approval(tid2))
+
+        # 4) TTL expiration fails closed.
+        tid3 = queue_db.enqueue("npm install foo", source="discord")
+        ap3 = queue_db.create_approval(
+            tid3,
+            risk_score=8,
+            reason="pkg",
+            requested_action="npm install foo",
+            ttl_seconds=600,
+            now=t0,
+        )
+        assert ap3 is not None
+        self.assertEqual(queue_db.expire_stale_approvals(now=t0 + timedelta(seconds=300)), 0)
+        self.assertEqual(queue_db.get_task(tid3)["status"], "awaiting_approval")  # type: ignore[index]
+        self.assertEqual(queue_db.expire_stale_approvals(now=t0 + timedelta(seconds=601)), 1)
+        self.assertEqual(queue_db.get_task(tid3)["status"], "cancelled")  # type: ignore[index]
+        self.assertIsNone(queue_db.get_pending_approval_for_task(tid3))
+
+        # 5) Late approve on expired pending approval (before sweeper runs) fails closed.
+        tid4 = queue_db.enqueue("git reset --hard HEAD~1", source="discord")
+        ap4 = queue_db.create_approval(
+            tid4,
+            risk_score=9,
+            reason="git reset",
+            requested_action="git reset --hard HEAD~1",
+            ttl_seconds=600,
+            now=t0,
+        )
+        assert ap4 is not None
+        res_late = queue_db.resolve_approval(
+            ap4["id"], "approved", "100", now=t0 + timedelta(seconds=601)
+        )
+        assert res_late is not None
+        self.assertFalse(res_late["changed"])
+        self.assertEqual(res_late["status"], "expired")
+        self.assertEqual(queue_db.get_task(tid4)["status"], "cancelled")  # type: ignore[index]
+        self.assertFalse(queue_db.has_approved_approval(tid4))
+
+        # 6) cancel_task on awaiting_approval cancels task and denies pending approval.
+        tid5 = queue_db.enqueue("winget install jq", source="discord")
+        ap5 = queue_db.create_approval(
+            tid5, risk_score=8, reason="pkg", requested_action="winget install jq", now=t0
+        )
+        assert ap5 is not None
+        self.assertTrue(queue_db.cancel_task(tid5))
+        self.assertEqual(queue_db.get_task(tid5)["status"], "cancelled")  # type: ignore[index]
+        self.assertIsNone(queue_db.get_pending_approval_for_task(tid5))
 
 
 if __name__ == "__main__":

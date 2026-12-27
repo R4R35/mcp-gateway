@@ -7,11 +7,13 @@ import subprocess
 import tempfile
 import threading
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-import worker
 import queue_db
+import router
+import worker
 
 
 class _FakePopen:
@@ -741,6 +743,116 @@ class TestWorker(unittest.TestCase):
                     mock_popen.assert_not_called()
                     self.assertFalse(res.ok)
                     self.assertIn("guardrail", res.error.lower())
+            finally:
+                if prev_db is None:
+                    os.environ.pop("QUEUE_DB_PATH", None)
+                else:
+                    os.environ["QUEUE_DB_PATH"] = prev_db
+                queue_db.reload_db_path()
+
+    def test_parse_args_approval_ttl_seconds(self) -> None:
+        with patch.dict(os.environ, {"APPROVAL_TTL_SECONDS": ""}, clear=False):
+            self.assertEqual(worker.parse_args([]).approval_ttl_seconds, 600)
+
+        with patch.dict(os.environ, {"APPROVAL_TTL_SECONDS": "120"}, clear=False):
+            self.assertEqual(worker.parse_args([]).approval_ttl_seconds, 120)
+
+        with patch.dict(os.environ, {"APPROVAL_TTL_SECONDS": "120"}, clear=False):
+            self.assertEqual(
+                worker.parse_args(["--approval-ttl-seconds", "45"]).approval_ttl_seconds,
+                45,
+            )
+
+    def test_worker_approval_gate_block_ask_approve_and_expire(self) -> None:
+        prev_db = os.environ.get("QUEUE_DB_PATH")
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            ws = base / "ws"
+            ws.mkdir()
+            os.environ["QUEUE_DB_PATH"] = str(base / "worker_appr.db")
+            queue_db.reload_db_path()
+            try:
+                queue_db.init_db()
+                queue_db.upsert_channel("700", name="appr-ch", default_workdir=str(ws))
+                cfg = worker.WorkerConfig(
+                    workspace_root=str(ws),
+                    guardrails_enabled=True,
+                    output_mode="terse",
+                    approval_ttl_seconds=600,
+                )
+                r_cfg = router.RouterConfig(enabled=True, llm_fallback=False)
+
+                # 1) Critical 'block' fails immediately and NEVER creates an approval.
+                t_block = queue_db.enqueue("run rm -rf /", workdir=str(ws), source="discord")
+                c_block = queue_db.claim_next_task()
+                assert c_block is not None and c_block["id"] == t_block
+                with patch("worker.subprocess.Popen") as mock_popen_block:
+                    st_block = worker.process_claimed_task(c_block, cfg, r_cfg, "agy.exe")
+                mock_popen_block.assert_not_called()
+                self.assertEqual(st_block, "failed")
+                self.assertIsNone(queue_db.get_pending_approval_for_task(t_block))
+
+                # 2) 'ask' moves task to awaiting_approval with 0 agy tokens spent.
+                t_ask = queue_db.enqueue(
+                    "run pip install requests",
+                    workdir=str(ws),
+                    channel_id="700",
+                    output_mode="verbose",
+                    source="discord",
+                )
+                c_ask = queue_db.claim_next_task()
+                assert c_ask is not None and c_ask["id"] == t_ask
+                with patch("worker.subprocess.Popen") as mock_popen_ask:
+                    st_ask = worker.process_claimed_task(c_ask, cfg, r_cfg, "agy.exe")
+                mock_popen_ask.assert_not_called()
+                self.assertEqual(st_ask, "awaiting_approval")
+                ap = queue_db.get_pending_approval_for_task(t_ask)
+                assert ap is not None
+                self.assertEqual(ap["risk_score"], 8)
+
+                # Approve -> task returns to pending preserving channel_id, workdir, output_mode.
+                queue_db.resolve_approval(ap["id"], "approved", "100")
+                c_resumed = queue_db.claim_next_task()
+                assert c_resumed is not None and c_resumed["id"] == t_ask
+                self.assertEqual(c_resumed["channel_id"], "700")
+                self.assertEqual(c_resumed["workdir"], str(ws))
+                self.assertEqual(c_resumed["output_mode"], "verbose")
+
+                ok_stdout = json.dumps({"status": "SUCCESS", "response": "installed"})
+                with patch(
+                    "worker.subprocess.Popen",
+                    return_value=_FakePopen(stdout_text=ok_stdout + "\n"),
+                ) as mock_popen_run:
+                    st_done = worker.process_claimed_task(c_resumed, cfg, r_cfg, "agy.exe")
+                mock_popen_run.assert_called_once()
+                self.assertEqual(st_done, "done")
+
+                # 3) Denied approval cancels task.
+                t_deny = queue_db.enqueue("git push --force", workdir=str(ws), source="discord")
+                c_deny = queue_db.claim_next_task()
+                assert c_deny is not None and c_deny["id"] == t_deny
+                with patch("worker.subprocess.Popen") as mock_popen_deny:
+                    self.assertEqual(
+                        worker.process_claimed_task(c_deny, cfg, r_cfg, "agy.exe"),
+                        "awaiting_approval",
+                    )
+                mock_popen_deny.assert_not_called()
+                ap_deny = queue_db.get_pending_approval_for_task(t_deny)
+                assert ap_deny is not None
+                queue_db.resolve_approval(ap_deny["id"], "denied", "100")
+                self.assertEqual(queue_db.get_task(t_deny)["status"], "cancelled")  # type: ignore[index]
+
+                # 4) Stale approval expires fail-closed to cancelled.
+                t_exp = queue_db.enqueue("npm install left-pad", workdir=str(ws), source="discord")
+                c_exp = queue_db.claim_next_task()
+                assert c_exp is not None and c_exp["id"] == t_exp
+                self.assertEqual(
+                    worker.process_claimed_task(c_exp, cfg, r_cfg, "agy.exe"),
+                    "awaiting_approval",
+                )
+                future = datetime.now(timezone.utc) + timedelta(seconds=601)
+                self.assertEqual(queue_db.expire_stale_approvals(now=future), 1)
+                self.assertEqual(queue_db.get_task(t_exp)["status"], "cancelled")  # type: ignore[index]
             finally:
                 if prev_db is None:
                     os.environ.pop("QUEUE_DB_PATH", None)

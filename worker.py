@@ -27,6 +27,7 @@ MAX_ARG_PROMPT_LEN = 20_000
 POLL_WAIT_SLICE_SEC = 0.2
 SUCCESS_STATUSES = {"", "SUCCESS", "OK", "COMPLETED"}
 DEFAULT_CHANNEL_MEMORY_MAX_CHARS = queue_db.DEFAULT_CHANNEL_MEMORY_MAX_CHARS
+DEFAULT_APPROVAL_TTL_SECONDS = queue_db.DEFAULT_APPROVAL_TTL_SECONDS
 VALID_OUTPUT_MODES: tuple[str, ...] = ("terse", "verbose")
 TERSE_OUTPUT_INSTRUCTION = (
     "[Output instructions: Reply in at most 5-6 concise lines with the key outcome/summary. "
@@ -115,6 +116,7 @@ class WorkerConfig:
     output_mode: str = "terse"
     channel_memory_max_chars: int = DEFAULT_CHANNEL_MEMORY_MAX_CHARS
     skills_dir: str | None = None
+    approval_ttl_seconds: int = DEFAULT_APPROVAL_TTL_SECONDS
     check_security: bool = False
     once: bool = False
 
@@ -128,6 +130,8 @@ class TaskRunResult:
     tokens_used: int | None = None
     elapsed_sec: float = 0.0
     cancelled: bool = False
+    awaiting_approval: bool = False
+    approval: dict | None = None
 
 
 def _env_flag(name: str) -> bool:
@@ -380,6 +384,7 @@ def run_task_with_agy(
     resolved_model: str | None = None,
     cancel_check: Callable[[], bool] | None = None,
     cancel_poll_interval: float = 0.5,
+    has_approved: bool | None = None,
 ) -> TaskRunResult:
     started = time.monotonic()
 
@@ -393,12 +398,12 @@ def run_task_with_agy(
 
     prompt = str(task["prompt"])
     guardrail_cfg = guardrails.GuardrailConfig.from_env()
-    verdict = guardrails.check_prompt_guardrails(
+    verdict = guardrails.classify_prompt_risk(
         prompt,
         enabled=config.guardrails_enabled,
         extra_deny_patterns=guardrail_cfg.extra_deny_patterns,
     )
-    if not verdict.allowed:
+    if verdict.decision == "block":
         return TaskRunResult(
             ok=False,
             error=verdict.reason,
@@ -430,17 +435,43 @@ def run_task_with_agy(
                 memory_max_chars=config.channel_memory_max_chars,
             )
             if prompt_with_context != prompt:
-                ctx_verdict = guardrails.check_prompt_guardrails(
+                ctx_verdict = guardrails.classify_prompt_risk(
                     prompt_with_context,
                     enabled=config.guardrails_enabled,
                     extra_deny_patterns=guardrail_cfg.extra_deny_patterns,
                 )
-                if not ctx_verdict.allowed:
+                if ctx_verdict.decision == "block":
                     return TaskRunResult(
                         ok=False,
                         error=f"Channel context blocked: {ctx_verdict.reason}",
                         elapsed_sec=time.monotonic() - started,
                     )
+                if ctx_verdict.decision == "ask" and verdict.decision != "ask":
+                    verdict = ctx_verdict
+
+    if verdict.decision == "ask":
+        approved = (
+            has_approved
+            if has_approved is not None
+            else (
+                queue_db.has_approved_approval(int(task["id"]))
+                if task.get("id") is not None
+                else False
+            )
+        )
+        if not approved:
+            return TaskRunResult(
+                ok=False,
+                error=verdict.reason,
+                elapsed_sec=time.monotonic() - started,
+                awaiting_approval=True,
+                approval={
+                    "risk_score": verdict.risk_score,
+                    "reason": verdict.reason,
+                    "requested_action": _preview(prompt, 300),
+                    "rule": verdict.rule,
+                },
+            )
 
     effective_prompt, _ = apply_output_mode(
         prompt_with_context,
@@ -763,7 +794,13 @@ def parse_args(argv: list[str] | None = None) -> WorkerConfig:
     parser.add_argument(
         "--skills-dir",
         default=(os.environ.get("SKILLS_DIR") or "").strip() or None,
-        help="Directory containing safe Markdown skill files (default: ./skills; env: SKILLS_DIR).",
+        help="Directory containing safe Markdown skill files (default: <gateway_dir>/skills; env: SKILLS_DIR).",
+    )
+    parser.add_argument(
+        "--approval-ttl-seconds",
+        type=int,
+        default=int((os.environ.get("APPROVAL_TTL_SECONDS") or str(DEFAULT_APPROVAL_TTL_SECONDS)).strip()),
+        help="TTL in seconds before pending human-in-the-loop approvals expire and fail closed (env: APPROVAL_TTL_SECONDS).",
     )
     parser.add_argument(
         "--check-security",
@@ -798,6 +835,7 @@ def parse_args(argv: list[str] | None = None) -> WorkerConfig:
         output_mode=ns.output_mode,
         channel_memory_max_chars=max(0, ns.channel_memory_max_chars),
         skills_dir=(ns.skills_dir or "").strip() or None,
+        approval_ttl_seconds=max(1, ns.approval_ttl_seconds),
         check_security=bool(ns.check_security),
         once=ns.once,
     )
@@ -842,6 +880,152 @@ def validate_runtime_security(
                 )
 
     return violations
+
+
+def process_claimed_task(
+    task: dict,
+    config: WorkerConfig,
+    router_cfg: router.RouterConfig,
+    agy_bin: str,
+    *,
+    stop_event: threading.Event | None = None,
+) -> str:
+    """Enforce risk gates (block / ask approval), route, execute, and finalize a claimed task."""
+    task_id = int(task["id"])
+    prompt = str(task["prompt"])
+    guardrail_cfg = guardrails.GuardrailConfig.from_env()
+    risk_verdict = guardrails.classify_prompt_risk(
+        prompt,
+        enabled=config.guardrails_enabled,
+        extra_deny_patterns=guardrail_cfg.extra_deny_patterns,
+    )
+
+    if risk_verdict.decision == "block":
+        final_status = queue_db.complete_task(
+            task_id,
+            status="failed",
+            result=None,
+            error=risk_verdict.reason,
+            memory_max_chars=config.channel_memory_max_chars,
+        )
+        log(f"task #{task_id} blocked by guardrails (never approvable): {risk_verdict.reason}")
+        return final_status or "failed"
+
+    approved = queue_db.has_approved_approval(task_id)
+    if risk_verdict.decision == "ask" and not approved:
+        approval = queue_db.create_approval(
+            task_id,
+            risk_score=risk_verdict.risk_score,
+            reason=risk_verdict.reason,
+            requested_action=_preview(prompt, 300),
+            ttl_seconds=config.approval_ttl_seconds,
+        )
+        if approval is not None:
+            log(
+                f"task #{task_id} awaiting_approval (approval #{approval['id']}, "
+                f"risk={approval['risk_score']}/10, expires={approval['expires_at']})"
+            )
+            return "awaiting_approval"
+        queue_db.complete_task(
+            task_id,
+            status="failed",
+            result=None,
+            error="Failed to create approval record (fail-closed).",
+            memory_max_chars=config.channel_memory_max_chars,
+        )
+        return "failed"
+
+    decision = router.route_task(
+        prompt,
+        workdir=task.get("workdir"),
+        requested_model=task.get("model"),
+        worker_model=config.model,
+        router_config=router_cfg,
+        agy_bin=agy_bin,
+    )
+    queue_db.update_task_routing(task_id, decision.model, decision.reason)
+    log(
+        f"task #{task_id} routed -> {decision.model or '<default>'} "
+        f"({decision.reason})"
+    )
+
+    outcome = run_task_with_agy(
+        task,
+        config,
+        stop_event=stop_event,
+        agy_bin=agy_bin,
+        resolved_model=decision.model,
+        cancel_check=lambda tid=task_id: queue_db.is_cancel_requested(tid),
+        has_approved=approved,
+    )
+
+    if outcome.awaiting_approval and outcome.approval is not None:
+        approval = queue_db.create_approval(
+            task_id,
+            risk_score=int(outcome.approval["risk_score"]),
+            reason=str(outcome.approval["reason"]),
+            requested_action=str(outcome.approval["requested_action"]),
+            ttl_seconds=config.approval_ttl_seconds,
+        )
+        if approval is not None:
+            log(
+                f"task #{task_id} awaiting_approval (approval #{approval['id']}, "
+                f"risk={approval['risk_score']}/10, expires={approval['expires_at']})"
+            )
+            return "awaiting_approval"
+        queue_db.complete_task(
+            task_id,
+            status="failed",
+            result=None,
+            error="Failed to create approval record (fail-closed).",
+            memory_max_chars=config.channel_memory_max_chars,
+        )
+        return "failed"
+
+    if outcome.cancelled:
+        updated = queue_db.mark_task_cancelled(task_id, error=outcome.error)
+        log(
+            f"task #{task_id} cancelled in {outcome.elapsed_sec:.2f}s "
+            f"(db_updated={updated})"
+        )
+        return "cancelled"
+
+    desired_status = "done" if outcome.ok else "failed"
+    final_status = queue_db.complete_task(
+        task_id,
+        status=desired_status,
+        result=outcome.result if outcome.ok else None,
+        error=None if outcome.ok else outcome.error,
+        conversation_id=outcome.conversation_id,
+        tokens_used=outcome.tokens_used,
+        routed_model=decision.model,
+        route_reason=decision.reason,
+        memory_max_chars=config.channel_memory_max_chars,
+    )
+
+    conv_part = f" conv={outcome.conversation_id}" if outcome.conversation_id else ""
+    tokens_part = f" tokens={outcome.tokens_used}" if outcome.tokens_used is not None else ""
+    if final_status == "done":
+        if str(task.get("source") or "") == "compact" and task.get("channel_id"):
+            log(
+                f"task #{task_id} compacted memory for channel {task['channel_id']} "
+                f"(cap={config.channel_memory_max_chars} chars)"
+            )
+        log(
+            f"task #{task_id} {final_status} in {outcome.elapsed_sec:.2f}s"
+            f"{conv_part}{tokens_part}: {_preview(outcome.result)}"
+        )
+    elif final_status == "cancelled":
+        log(
+            f"task #{task_id} cancelled during completion in {outcome.elapsed_sec:.2f}s"
+            f"{conv_part}{tokens_part}"
+        )
+    else:
+        log(
+            f"task #{task_id} {final_status} in {outcome.elapsed_sec:.2f}s"
+            f"{conv_part}{tokens_part}: {_preview(outcome.error)}"
+        )
+    return final_status or desired_status
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -931,6 +1115,10 @@ def main(argv: list[str] | None = None) -> int:
 
     while not stop_event.is_set():
         try:
+            expired_count = queue_db.expire_stale_approvals()
+            if expired_count:
+                log(f"Expired {expired_count} stale pending approval(s) (fail-closed).")
+
             task = queue_db.claim_next_task()
             if not task:
                 if config.once:
@@ -942,28 +1130,13 @@ def main(argv: list[str] | None = None) -> int:
             task_id = int(task["id"])
             log(f"task #{task_id} claimed: {_preview(str(task['prompt']), 100)}")
 
-            decision = router.route_task(
-                str(task["prompt"]),
-                workdir=task.get("workdir"),
-                requested_model=task.get("model"),
-                worker_model=config.model,
-                router_config=router_cfg,
-                agy_bin=agy_bin,
-            )
-            queue_db.update_task_routing(task_id, decision.model, decision.reason)
-            log(
-                f"task #{task_id} routed -> {decision.model or '<default>'} "
-                f"({decision.reason})"
-            )
-
             try:
-                outcome = run_task_with_agy(
+                process_claimed_task(
                     task,
                     config,
+                    router_cfg,
+                    agy_bin,
                     stop_event=stop_event,
-                    agy_bin=agy_bin,
-                    resolved_model=decision.model,
-                    cancel_check=lambda tid=task_id: queue_db.is_cancel_requested(tid),
                 )
             except InterruptedError:
                 final_status = queue_db.reconcile_interrupted_task(task_id)
@@ -972,52 +1145,6 @@ def main(argv: list[str] | None = None) -> int:
                     f"(status={final_status})."
                 )
                 break
-
-            if outcome.cancelled:
-                updated = queue_db.mark_task_cancelled(task_id, error=outcome.error)
-                log(
-                    f"task #{task_id} cancelled in {outcome.elapsed_sec:.2f}s "
-                    f"(db_updated={updated})"
-                )
-                if config.once:
-                    break
-                continue
-
-            desired_status = "done" if outcome.ok else "failed"
-            final_status = queue_db.complete_task(
-                task_id,
-                status=desired_status,
-                result=outcome.result if outcome.ok else None,
-                error=None if outcome.ok else outcome.error,
-                conversation_id=outcome.conversation_id,
-                tokens_used=outcome.tokens_used,
-                routed_model=decision.model,
-                route_reason=decision.reason,
-                memory_max_chars=config.channel_memory_max_chars,
-            )
-
-            conv_part = f" conv={outcome.conversation_id}" if outcome.conversation_id else ""
-            tokens_part = f" tokens={outcome.tokens_used}" if outcome.tokens_used is not None else ""
-            if final_status == "done":
-                if str(task.get("source") or "") == "compact" and task.get("channel_id"):
-                    log(
-                        f"task #{task_id} compacted memory for channel {task['channel_id']} "
-                        f"(cap={config.channel_memory_max_chars} chars)"
-                    )
-                log(
-                    f"task #{task_id} {final_status} in {outcome.elapsed_sec:.2f}s"
-                    f"{conv_part}{tokens_part}: {_preview(outcome.result)}"
-                )
-            elif final_status == "cancelled":
-                log(
-                    f"task #{task_id} cancelled during completion in {outcome.elapsed_sec:.2f}s"
-                    f"{conv_part}{tokens_part}"
-                )
-            else:
-                log(
-                    f"task #{task_id} {final_status} in {outcome.elapsed_sec:.2f}s"
-                    f"{conv_part}{tokens_part}: {_preview(outcome.error)}"
-                )
 
             if config.once:
                 break
