@@ -320,11 +320,36 @@ class BotConfig:
         )
 
 
+def _sanitize_compact_field(
+    raw: str,
+    limit: int,
+    *,
+    guardrails_enabled: bool,
+    extra_deny_patterns: tuple[str, ...],
+) -> str:
+    # Redact secrets on the FULL text BEFORE truncating to a preview.
+    active_secrets = tuple(
+        s for s in ((os.environ.get("DISCORD_BOT_TOKEN") or "").strip(),) if s
+    )
+    redacted = guardrails.redact_secrets(raw, extra_secrets=active_secrets)
+    if guardrails_enabled:
+        verdict = guardrails.check_prompt_guardrails(
+            redacted,
+            enabled=True,
+            extra_deny_patterns=extra_deny_patterns,
+        )
+        if not verdict.allowed:
+            return "[omitted by prompt guardrails]"
+    return _preview(redacted, limit)
+
+
 def build_compact_prompt(
     channel: dict,
     tasks: Sequence[dict],
     *,
     max_chars: int = queue_db.DEFAULT_CHANNEL_MEMORY_MAX_CHARS,
+    guardrails_enabled: bool = True,
+    extra_deny_patterns: tuple[str, ...] = (),
 ) -> str:
     """Build a bounded summarization prompt for the simple-tier /compact task."""
     parts = [
@@ -334,14 +359,38 @@ def build_compact_prompt(
         "Include key decisions, architecture facts, completed milestones, and open next steps. "
         "Output ONLY the plain summary text (no preamble or code fence wrapper).",
     ]
-    existing_memory = guardrails.redact_secrets(str(channel.get("memory_summary") or "").strip())
+    active_secrets = tuple(
+        s for s in ((os.environ.get("DISCORD_BOT_TOKEN") or "").strip(),) if s
+    )
+    existing_memory = guardrails.redact_secrets(
+        str(channel.get("memory_summary") or "").strip(),
+        extra_secrets=active_secrets,
+    )
     if existing_memory:
+        if guardrails_enabled:
+            mem_verdict = guardrails.check_prompt_guardrails(
+                existing_memory,
+                enabled=True,
+                extra_deny_patterns=extra_deny_patterns,
+            )
+            if not mem_verdict.allowed:
+                existing_memory = "[omitted by prompt guardrails]"
         parts.append(f"\n[Existing Memory]\n{queue_db.truncate_memory(existing_memory, max_chars)}")
 
     lines: list[str] = []
     for task in tasks:
-        t_prompt = guardrails.redact_secrets(_preview(str(task.get("prompt") or ""), 240))
-        t_result = guardrails.redact_secrets(_preview(str(task.get("result") or ""), 320))
+        t_prompt = _sanitize_compact_field(
+            str(task.get("prompt") or ""),
+            240,
+            guardrails_enabled=guardrails_enabled,
+            extra_deny_patterns=extra_deny_patterns,
+        )
+        t_result = _sanitize_compact_field(
+            str(task.get("result") or ""),
+            320,
+            guardrails_enabled=guardrails_enabled,
+            extra_deny_patterns=extra_deny_patterns,
+        )
         lines.append(f"- Task #{task['id']}: Prompt: {t_prompt} | Outcome: {t_result}")
     if lines:
         parts.append("\n[Recent Completed Tasks]\n" + "\n".join(lines))
@@ -757,9 +806,17 @@ class GatewayBot(discord.Client):
                 )
                 return
 
+            task_channel = str(task.get("channel_id") or "").strip()
+            assert interaction.channel is not None
+            if task_channel and str(interaction.channel.id) != task_channel:
+                await interaction.response.send_message(
+                    f"❌ Task `#{task_id}` belongs to a different channel.",
+                    ephemeral=True,
+                )
+                return
+
             await interaction.response.send_message(format_task_header(task))
             status_msg = await interaction.original_response()
-            assert interaction.channel is not None
             await self._deliver_final_task(status_msg, interaction.channel, task)
 
         @self.tree.command(name="tasks", description="List recent tasks from the queue.")
@@ -989,7 +1046,8 @@ class GatewayBot(discord.Client):
                             ephemeral=True,
                         )
                         return
-                    _, load_errors = guardrails.load_skills(
+                    _, load_errors = await asyncio.to_thread(
+                        guardrails.load_skills,
                         valid_names,
                         skills_dir=self.config.skills_dir,
                     )
@@ -1031,7 +1089,10 @@ class GatewayBot(discord.Client):
             cid = str(interaction.channel.id)
             cfg = await asyncio.to_thread(queue_db.get_channel, cid)
             if not cfg:
-                available = guardrails.list_available_skills(skills_dir=self.config.skills_dir)
+                available = await asyncio.to_thread(
+                    guardrails.list_available_skills,
+                    skills_dir=self.config.skills_dir,
+                )
                 avail_hint = ", ".join(f"`{s}`" for s in available) if available else "none"
                 await interaction.response.send_message(
                     f"ℹ️ Channel `{cid}` is **stateless** (not configured).\n"
@@ -1106,8 +1167,11 @@ class GatewayBot(discord.Client):
                 cfg,
                 recent_tasks,
                 max_chars=self.config.channel_memory_max_chars,
+                guardrails_enabled=self.config.guardrails_enabled,
+                extra_deny_patterns=self.config.extra_deny_patterns,
             )
             simple_model = router.RouterConfig.from_env().model_simple
+            compact_upto_id = max(int(t["id"]) for t in recent_tasks)
             task_id = await asyncio.to_thread(
                 queue_db.enqueue,
                 compact_prompt,
@@ -1116,6 +1180,8 @@ class GatewayBot(discord.Client):
                 source="compact",
                 output_mode="verbose",
                 channel_id=cid,
+                base_memory_version=int(cfg.get("memory_version") or 0),
+                compact_upto_task_id=compact_upto_id,
             )
             log(
                 f"enqueued compact task #{task_id} for channel={cid} "
@@ -1288,6 +1354,17 @@ class GatewayBot(discord.Client):
             if not orig:
                 return
 
+            orig_channel = str(orig.get("channel_id") or "").strip()
+            if orig_channel and str(payload.channel_id) != orig_channel:
+                try:
+                    await message.reply(
+                        "❌ Cannot retry a channel-bound task from a different channel.",
+                        mention_author=False,
+                    )
+                except discord.HTTPException:
+                    pass
+                return
+
             verdict = guardrails.check_prompt_guardrails(
                 str(orig["prompt"]),
                 enabled=self.config.guardrails_enabled,
@@ -1323,6 +1400,8 @@ class GatewayBot(discord.Client):
                 source=orig.get("source") or "discord",
                 output_mode=orig.get("output_mode"),
                 channel_id=orig.get("channel_id"),
+                base_memory_version=orig.get("base_memory_version"),
+                compact_upto_task_id=orig.get("compact_upto_task_id"),
             )
             log(
                 f"retried task #{task_id} -> #{new_task_id} via reaction "

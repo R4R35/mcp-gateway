@@ -260,7 +260,7 @@ All worker options can be passed as CLI flags or environment variables (in shell
 | `--check-security` | — | off | Print runtime sandbox checks (never prints secrets) and exit `0`/`1`. |
 | `--output-mode` | `OUTPUT_MODE` | `terse` | Default response verbosity (`terse` instructs `agy` to reply in max 5–6 lines and write details into `README.md` in `workdir`; `verbose` sends the raw prompt). |
 | `--channel-memory-max-chars` | `CHANNEL_MEMORY_MAX_CHARS` | `2000` | Maximum characters of per-channel `[Memory]` injected into prompts and saved by `/compact`. |
-| `--skills-dir` | `SKILLS_DIR` | `./skills` | Directory containing safe Markdown skill files (`<name>.md`) loaded for configured channels. |
+| `--skills-dir` | `SKILLS_DIR` | `<gateway_dir>/skills` | Directory containing safe Markdown skill files (`<name>.md`) loaded for configured channels (defaults to the `skills/` folder inside the `mcp-gateway` installation directory). |
 | `--guardrails` / `--no-guardrails` | `GUARDRAILS_PROMPT_CHECK` | on (`1`) | Enable first-layer regex safety check for destructive/tampering prompts. |
 | `--skip-permissions` | `AGY_SKIP_PERMISSIONS` | off (`1` enables) | Pass `--dangerously-skip-permissions` to `agy`. |
 | `--use-shared-server` | `AGY_USE_SHARED_SERVER` | off (`1` enables) | Attach to the shared `agy` server instead of passing `--no-server`. |
@@ -319,6 +319,36 @@ Do **not** rely on regex prompt filtering alone — an LLM can bypass text block
 | `claim_next_task` | — | Atomically claims the oldest `pending` task and marks it `running` (or returns `{"status": "empty"}`). |
 | `finish_task` | `task_id: int`, `status: str`, `result: str = ""`, `error: str = ""` | Marks a task as `done` or `failed` and stores its `result` or `error`. |
 
+## Benchmarks (Offline Simulation)
+
+> **Transparency note:** The numbers below come from a **100% offline, deterministic simulation** (`scripts/benchmark.py`) run against a temporary SQLite database with synthetic assistant responses — **not** live LLM API calls or real billing logs.
+> - Token counts are approximated at `~4 chars/token` (no external tokenizer dependency).
+> - Cost-weighted figures use illustrative relative tier multipliers (`simple=1x`, `medium=3x`, `hard=8x`, `orchestrator=12x`), not official provider pricing.
+> - Real-world savings vary with actual prompt/response sizes, compaction cadence, and provider pricing.
+> - The benchmark exercises the **real production code paths** (`router.route_task`, `worker.build_channel_context_prompt`, `worker.apply_output_mode`, `discord_bot.build_compact_prompt`, and `queue_db` compaction) and never touches your real `queue.db` or `.env`.
+
+Default run (`--turns 20 --compact-every 5 --memory-max-chars 2000`):
+
+| Benchmark | Baseline | With `mcp-gateway` | Estimated Savings / Notes |
+| :--- | :--- | :--- | :--- |
+| **Compactor (v0.6)** — Rolling memory vs. full history replay | 89,636 input tokens (peak 8,949/turn) | 6,734 total tokens (4,239 turn + 2,495 `/compact` overhead across 3 runs; peak 262/turn) | **92.5% net tokens saved** (breakeven at turn 5; 63.5x char compression) |
+| **Smart Router (v0.3)** — 24-prompt EN/RO suite (`0` routing tokens, ~2.3 ms total) | Always-Hard (`8x`) / Always-Orchestrator (`12x`) | 23/24 (95.8%) tier accuracy (`simple=7, medium=7, hard=6, orchestrator=4`) | **5.8% / 37.2%** weighted savings on heavy balanced suite; **32.3% / 54.9%** on a realistic dev mix (`50% simple / 30% medium / 15% hard / 5% orchestrator`) |
+| **Combined Stack** — Compactor + Router + `terse` mode vs. Always-Hard full history | 98,636 raw tokens / 789,088 weighted | 9,868 raw tokens / 43,336 weighted (incl. 3 `/compact` runs on `simple` tier) | **90.0% raw tokens saved** / **94.5% cost-weighted savings** |
+
+Reproduce locally (or pass `--json` for machine-readable output):
+
+```powershell
+# Windows (PowerShell)
+.\.venv\Scripts\python.exe scripts\benchmark.py
+.\.venv\Scripts\python.exe scripts\benchmark.py --turns 30 --compact-every 5 --memory-max-chars 2000 --json
+```
+
+```bash
+# macOS / Linux
+.venv/bin/python scripts/benchmark.py
+.venv/bin/python scripts/benchmark.py --turns 30 --compact-every 5 --memory-max-chars 2000 --json
+```
+
 ## Running Tests
 
 All tests use Python's stdlib `unittest` with temporary SQLite databases and mocks (100% offline — they never touch `queue.db` or require network access).
@@ -342,6 +372,7 @@ All tests use Python's stdlib `unittest` with temporary SQLite databases and moc
 - `worker.py` — Background worker that polls `queue.db`, routes tasks, and executes them via `agy`.
 - `discord_bot.py` — Optional Discord bot frontend for submitting and tracking tasks remotely (including `/channel setup`, `/channel info`, and `/compact`).
 - `skills/` — Safe Markdown skill files injected into configured channels (includes `skills/concise.md`).
+- `scripts/benchmark.py` — Offline benchmark measuring compactor, smart router, and combined token savings (`python scripts/benchmark.py`).
 - `tests/` — Offline `unittest` test suite covering all modules.
 - `AGENTS.md` — TDD workflow, sandbox, security, and contribution rules for AI agents.
 - `.env.example` — Template for environment configuration.

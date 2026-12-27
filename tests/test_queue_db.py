@@ -14,7 +14,9 @@ class TestQueueDB(unittest.TestCase):
         self._tmpdir = tempfile.TemporaryDirectory()
         self.db_path = Path(self._tmpdir.name) / "test_queue.db"
         self._prev_db_env = os.environ.get("QUEUE_DB_PATH")
+        self._prev_mem_env = os.environ.get("CHANNEL_MEMORY_MAX_CHARS")
         os.environ["QUEUE_DB_PATH"] = str(self.db_path)
+        os.environ["CHANNEL_MEMORY_MAX_CHARS"] = "2000"
         queue_db.reload_db_path()
 
     def tearDown(self) -> None:
@@ -22,6 +24,10 @@ class TestQueueDB(unittest.TestCase):
             os.environ.pop("QUEUE_DB_PATH", None)
         else:
             os.environ["QUEUE_DB_PATH"] = self._prev_db_env
+        if self._prev_mem_env is None:
+            os.environ.pop("CHANNEL_MEMORY_MAX_CHARS", None)
+        else:
+            os.environ["CHANNEL_MEMORY_MAX_CHARS"] = self._prev_mem_env
         queue_db.reload_db_path()
         self._tmpdir.cleanup()
 
@@ -101,10 +107,12 @@ class TestQueueDB(unittest.TestCase):
             "route_reason",
             "output_mode",
             "channel_id",
+            "worker_version",
+            "base_memory_version",
+            "compact_upto_task_id",
         ):
             self.assertIn(col, row)
             self.assertIsNone(row[col])
-        self.assertIn("channel_id", row)
         conn = queue_db.get_conn()
         try:
             channel_cols = {
@@ -121,6 +129,7 @@ class TestQueueDB(unittest.TestCase):
                 "skills",
                 "memory_summary",
                 "tasks_since_compact",
+                "memory_version",
                 "updated_at",
             },
         )
@@ -165,10 +174,16 @@ class TestQueueDB(unittest.TestCase):
         self.assertIn("route_reason", row)
         self.assertIn("output_mode", row)
         self.assertIn("channel_id", row)
+        self.assertIn("worker_version", row)
+        self.assertIn("base_memory_version", row)
+        self.assertIn("compact_upto_task_id", row)
         self.assertIsNone(row["routed_model"])
         self.assertIsNone(row["route_reason"])
         self.assertIsNone(row["output_mode"])
         self.assertIsNone(row["channel_id"])
+        self.assertIsNone(row["worker_version"])
+        self.assertIsNone(row["base_memory_version"])
+        self.assertIsNone(row["compact_upto_task_id"])
 
     def test_claim_fifo_requeue_and_finish_if_running_coalesce(self) -> None:
         queue_db.init_db()
@@ -499,7 +514,7 @@ class TestQueueDB(unittest.TestCase):
         self.assertEqual(queue_db.get_channel("333")["tasks_since_compact"], 3)  # type: ignore[index]
 
         # Now finish compact -> only the 2 tasks completed after t_cmp.created_at should remain.
-        queue_db.complete_task(t_cmp, "done", result="summary 1")
+        queue_db.complete_task(t_cmp, "done", result="summary 1", memory_max_chars=2000)
         ch_after = queue_db.get_channel("333")
         assert ch_after is not None
         self.assertEqual(ch_after["memory_summary"], "summary 1")
@@ -510,11 +525,185 @@ class TestQueueDB(unittest.TestCase):
         t_cmp2 = queue_db.enqueue("compact 2", channel_id="333", source="compact")
         c_cmp2 = queue_db.claim_next_task()
         assert c_cmp2 is not None and c_cmp2["id"] == t_cmp2
-        queue_db.complete_task(t_cmp2, "done", result="summary 2")
+        queue_db.complete_task(t_cmp2, "done", result="summary 2", memory_max_chars=2000)
         ch_final = queue_db.get_channel("333")
         assert ch_final is not None
         self.assertEqual(ch_final["memory_summary"], "summary 2")
         self.assertEqual(ch_final["tasks_since_compact"], 0)
+
+    def test_memory_revision_rejects_stale_and_reset_compacts(self) -> None:
+        queue_db.init_db()
+        queue_db.upsert_channel("444", name="rev-ch")
+
+        # Two concurrent compactions snapshot version 0.
+        t_cmp_a = queue_db.enqueue(
+            "compact A", channel_id="444", source="compact", base_memory_version=0
+        )
+        t_cmp_b = queue_db.enqueue(
+            "compact B", channel_id="444", source="compact", base_memory_version=0
+        )
+        ca = queue_db.claim_next_task()
+        cb = queue_db.claim_next_task()
+        assert ca is not None and cb is not None
+
+        # First commits and bumps memory_version to 1.
+        self.assertEqual(
+            queue_db.complete_task(t_cmp_a, "done", result="summary A", memory_max_chars=2000),
+            "done",
+        )
+        ch1 = queue_db.get_channel("444")
+        assert ch1 is not None
+        self.assertEqual(ch1["memory_summary"], "summary A")
+        self.assertEqual(ch1["memory_version"], 1)
+
+        # Second has obsolete base_memory_version=0 -> fails without clobbering A.
+        self.assertEqual(
+            queue_db.complete_task(t_cmp_b, "done", result="summary B", memory_max_chars=2000),
+            "failed",
+        )
+        ch2 = queue_db.get_channel("444")
+        assert ch2 is not None
+        self.assertEqual(ch2["memory_summary"], "summary A")
+        self.assertEqual(ch2["memory_version"], 1)
+
+        # Reset while a new compact is pending/running cancels pending and rejects running.
+        t_cmp_pending = queue_db.enqueue(
+            "compact pending", channel_id="444", source="compact", base_memory_version=1
+        )
+        t_cmp_running = queue_db.enqueue(
+            "compact running", channel_id="444", source="compact", base_memory_version=1
+        )
+        cr = queue_db.claim_next_task()
+        assert cr is not None and cr["id"] == t_cmp_pending
+        cr2 = queue_db.claim_next_task()
+        assert cr2 is not None and cr2["id"] == t_cmp_running
+        t_cmp_still_pending = queue_db.enqueue(
+            "compact still pending", channel_id="444", source="compact", base_memory_version=1
+        )
+
+        ch_reset = queue_db.upsert_channel("444", reset_memory=True)
+        self.assertEqual(ch_reset["memory_summary"], "")
+        self.assertEqual(ch_reset["tasks_since_compact"], 0)
+        self.assertEqual(ch_reset["memory_version"], 2)
+        self.assertEqual(queue_db.get_task(t_cmp_still_pending)["status"], "cancelled")  # type: ignore[index]
+
+        # Running compact from pre-reset snapshot fails and does NOT restore old summary.
+        self.assertEqual(
+            queue_db.complete_task(t_cmp_running, "done", result="stale summary", memory_max_chars=2000),
+            "failed",
+        )
+        ch_after = queue_db.get_channel("444")
+        assert ch_after is not None
+        self.assertEqual(ch_after["memory_summary"], "")
+        self.assertEqual(ch_after["memory_version"], 2)
+
+    def test_blank_compact_result_fails_without_touching_memory(self) -> None:
+        queue_db.init_db()
+        queue_db.upsert_channel("555", name="blank-ch", memory_summary="keep me")
+        queue_db.increment_channel_tasks("555")
+        ver = queue_db.get_channel("555")["memory_version"]  # type: ignore[index]
+
+        t_cmp = queue_db.enqueue(
+            "compact blank", channel_id="555", source="compact", base_memory_version=ver
+        )
+        claimed = queue_db.claim_next_task()
+        assert claimed is not None and claimed["id"] == t_cmp
+
+        self.assertEqual(
+            queue_db.complete_task(t_cmp, "done", result="   ", memory_max_chars=2000),
+            "failed",
+        )
+        row = queue_db.get_task(t_cmp)
+        assert row is not None
+        self.assertEqual(row["status"], "failed")
+        self.assertIn("empty", str(row["error"]).lower())
+        ch = queue_db.get_channel("555")
+        assert ch is not None
+        self.assertEqual(ch["memory_summary"], "keep me")
+        self.assertEqual(ch["tasks_since_compact"], 1)
+
+    def test_compact_upto_task_id_boundary_counts_later_tasks(self) -> None:
+        queue_db.init_db()
+        queue_db.upsert_channel("666", name="bound-ch")
+
+        t1 = queue_db.enqueue("included", channel_id="666", source="discord")
+        c1 = queue_db.claim_next_task()
+        assert c1 is not None
+        queue_db.complete_task(t1, "done", result="r1")
+
+        # t2 is enqueued AFTER t1 (outside snapshot boundary) even before t_cmp is enqueued.
+        t2 = queue_db.enqueue("after snapshot", channel_id="666", source="discord")
+        c2 = queue_db.claim_next_task()
+        assert c2 is not None
+        queue_db.complete_task(t2, "done", result="r2")
+
+        t_cmp = queue_db.enqueue(
+            "compact",
+            channel_id="666",
+            source="compact",
+            base_memory_version=0,
+            compact_upto_task_id=t1,
+        )
+        cc = queue_db.claim_next_task()
+        assert cc is not None
+        self.assertEqual(
+            queue_db.complete_task(t_cmp, "done", result="summary up to t1", memory_max_chars=2000),
+            "done",
+        )
+        ch = queue_db.get_channel("666")
+        assert ch is not None
+        self.assertEqual(ch["tasks_since_compact"], 1)
+
+    def test_upsert_channel_preserves_memory_and_counter_atomically(self) -> None:
+        queue_db.init_db()
+        queue_db.upsert_channel("777", name="orig", default_workdir="/tmp/w", skills="concise")
+        queue_db.update_channel_memory("777", "saved mem", reset_counter=False, max_chars=2000)
+        queue_db.increment_channel_tasks("777")
+        ver_before = queue_db.get_channel("777")["memory_version"]  # type: ignore[index]
+
+        updated = queue_db.upsert_channel("777", skills="concise,other")
+        self.assertEqual(updated["name"], "orig")
+        self.assertEqual(updated["default_workdir"], "/tmp/w")
+        self.assertEqual(updated["skills"], "concise,other")
+        self.assertEqual(updated["memory_summary"], "saved mem")
+        self.assertEqual(updated["tasks_since_compact"], 1)
+        self.assertEqual(updated["memory_version"], ver_before)
+
+    def test_incompatible_worker_trigger_and_channel_filtering(self) -> None:
+        queue_db.init_db()
+        t_ch = queue_db.enqueue("channel task", channel_id="888", source="discord")
+        t_cmp = queue_db.enqueue("compact task", channel_id="888", source="compact")
+        t_plain = queue_db.enqueue("stateless task", source="mcp")
+
+        # Legacy worker UPDATE without worker_version >= 6 must abort for channel/compact tasks.
+        conn = queue_db.get_conn()
+        try:
+            for tid in (t_ch, t_cmp):
+                with self.assertRaises(sqlite3.IntegrityError):
+                    conn.execute(
+                        "UPDATE tasks SET status = 'running', updated_at = '2026-01-01T00:00:00+00:00' "
+                        "WHERE id = ? AND status = 'pending'",
+                        (tid,),
+                    )
+                    conn.commit()
+                conn.rollback()
+        finally:
+            conn.close()
+
+        # claim_next_task(include_channel_tasks=False) skips channel and compact tasks.
+        claimed_plain = queue_db.claim_next_task(include_channel_tasks=False)
+        assert claimed_plain is not None
+        self.assertEqual(claimed_plain["id"], t_plain)
+
+        # Requeue clears worker_version back to None.
+        self.assertTrue(queue_db.requeue_task(t_plain))
+        self.assertIsNone(queue_db.get_task(t_plain)["worker_version"])  # type: ignore[index]
+
+        # Normal worker (protocol version >= 6) can claim channel task.
+        claimed_ch = queue_db.claim_next_task()
+        assert claimed_ch is not None
+        self.assertEqual(claimed_ch["id"], t_ch)
+        self.assertEqual(claimed_ch["worker_version"], queue_db.QUEUE_PROTOCOL_VERSION)
 
 
 if __name__ == "__main__":

@@ -150,6 +150,30 @@ class TestMCPGateway(unittest.TestCase):
         self.assertIn("error", bad)
         self.assertEqual(len(mcp_gateway.list_tasks(limit=10)), 1)
 
+    def test_mcp_isolated_from_channel_and_compact_tasks(self) -> None:
+        queue_db.upsert_channel("500", name="private", memory_summary="safe memory")
+        ch_tid = queue_db.enqueue("channel task", channel_id="500", source="discord")
+        cmp_tid = queue_db.enqueue("private history", channel_id="500", source="compact")
+
+        # MCP cannot claim channel-bound or compact tasks.
+        self.assertEqual(mcp_gateway.claim_next_task(), {"status": "empty"})
+
+        # MCP cannot read or list compact tasks containing aggregated channel history.
+        self.assertIn("error", mcp_gateway.get_task_status(cmp_tid))
+        listed_ids = [t["id"] for t in mcp_gateway.list_tasks(limit=10)]
+        self.assertNotIn(cmp_tid, listed_ids)
+        self.assertIn(ch_tid, listed_ids)
+
+        # Even if claimed by a worker, MCP cannot finalize compact/channel tasks or mutate memory.
+        claimed_ch = queue_db.claim_next_task()
+        assert claimed_ch is not None and claimed_ch["id"] == ch_tid
+        self.assertIn("error", mcp_gateway.finish_task(ch_tid, "done", result="mcp hijack"))
+
+        claimed_cmp = queue_db.claim_next_task()
+        assert claimed_cmp is not None and claimed_cmp["id"] == cmp_tid
+        self.assertIn("error", mcp_gateway.finish_task(cmp_tid, "done", result="poisoned memory"))
+        self.assertEqual(queue_db.get_channel("500")["memory_summary"], "safe memory")  # type: ignore[index]
+
 
 if __name__ == "__main__":
     unittest.main()

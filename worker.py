@@ -429,6 +429,18 @@ def run_task_with_agy(
                 skills_dir=skills_path,
                 memory_max_chars=config.channel_memory_max_chars,
             )
+            if prompt_with_context != prompt:
+                ctx_verdict = guardrails.check_prompt_guardrails(
+                    prompt_with_context,
+                    enabled=config.guardrails_enabled,
+                    extra_deny_patterns=guardrail_cfg.extra_deny_patterns,
+                )
+                if not ctx_verdict.allowed:
+                    return TaskRunResult(
+                        ok=False,
+                        error=f"Channel context blocked: {ctx_verdict.reason}",
+                        elapsed_sec=time.monotonic() - started,
+                    )
 
     effective_prompt, _ = apply_output_mode(
         prompt_with_context,

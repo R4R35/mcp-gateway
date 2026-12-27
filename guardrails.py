@@ -711,6 +711,7 @@ class BoundDir:
             flags = (
                 os.O_RDONLY
                 | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_NONBLOCK", 0)
                 | getattr(os, "O_BINARY", 0)
             )
             fd = os.open(name, flags, dir_fd=self._fd)
@@ -878,6 +879,8 @@ def load_skill_markdown(
     max_chars: int = 8000,
 ) -> tuple[str | None, str | None]:
     """Safely read `<skills_dir>/<name>.md` without traversal or symlink escapes."""
+    if max_chars <= 0:
+        return None, "max_chars must be a positive integer."
     clean_name, err = validate_skill_name(name)
     if err or clean_name is None:
         return None, err or "Invalid skill name."
@@ -914,7 +917,11 @@ def load_skills(
 
     for raw_name in skill_names:
         if remaining <= 0:
-            break
+            errors.append(
+                f"Skill '{raw_name.strip()}' skipped: total skill character budget "
+                f"({max_total_chars}) exhausted."
+            )
+            continue
         per_limit = min(max(1, int(max_chars_per_skill)), remaining)
         text, err = load_skill_markdown(
             raw_name,

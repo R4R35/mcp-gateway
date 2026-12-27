@@ -561,6 +561,62 @@ class TestGuardrails(unittest.TestCase):
 
             self.assertEqual(guardrails.list_available_skills(skills_dir=skills_dir), ["concise", "long"])
 
+            # Non-positive max_chars must be rejected rather than returning 1 byte/char.
+            for bad_limit in (0, -5):
+                val, err = guardrails.load_skill_markdown(
+                    "concise", skills_dir=skills_dir, max_chars=bad_limit
+                )
+                self.assertIsNone(val)
+                self.assertIsNotNone(err)
+
+            # load_skills must report skills skipped after total budget is exhausted.
+            (skills_dir / "sk_a.md").write_text("A" * 60, encoding="utf-8")
+            (skills_dir / "sk_b.md").write_text("B" * 60, encoding="utf-8")
+            loaded, errs = guardrails.load_skills(
+                ["sk_a", "sk_b"], skills_dir=skills_dir, max_total_chars=60
+            )
+            self.assertEqual([n for n, _ in loaded], ["sk_a"])
+            self.assertTrue(any("sk_b" in e for e in errs))
+
+    def test_read_regular_text_uses_nonblock_and_rejects_fifo_on_posix(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            seen_flags: list[int] = []
+            closed_fds: list[int] = []
+
+            def fake_open(path: str, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+                seen_flags.append(flags)
+                return 200 if dir_fd is None else 201
+
+            def fake_fstat(fd: int) -> object:
+                class _St:
+                    st_mode = (stat.S_IFDIR | 0o755) if fd == 200 else (stat.S_IFIFO | 0o600)
+                    st_dev = 1
+                    st_ino = fd
+                    st_file_attributes = 0
+                return _St()
+
+            fake_nofollow = 0x20000
+            fake_directory = 0x10000
+            fake_nonblock = 0x0800
+            with (
+                patch.object(guardrails, "_supports_dir_fd", return_value=True),
+                patch.object(guardrails.os, "O_NOFOLLOW", fake_nofollow, create=True),
+                patch.object(guardrails.os, "O_DIRECTORY", fake_directory, create=True),
+                patch.object(guardrails.os, "O_NONBLOCK", fake_nonblock, create=True),
+                patch.object(guardrails.os, "open", side_effect=fake_open),
+                patch.object(guardrails.os, "fstat", side_effect=fake_fstat),
+                patch.object(guardrails.os, "close", side_effect=closed_fds.append),
+            ):
+                with guardrails.BoundDir.open(base, boundary=base) as bound:
+                    with self.assertRaises(OSError):
+                        bound.read_regular_text("pipe.md")
+
+            self.assertTrue(seen_flags[1] & fake_nofollow)
+            self.assertTrue(seen_flags[1] & fake_nonblock)
+            self.assertIn(201, closed_fds)
+            self.assertIn(200, closed_fds)
+
 
 if __name__ == "__main__":
     unittest.main()

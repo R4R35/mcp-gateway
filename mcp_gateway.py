@@ -71,6 +71,8 @@ def get_task_status(task_id: int) -> dict:
     task = queue_db.get_task(task_id)
     if not task:
         return {"error": f"Task {task_id} not found"}
+    if task.get("source") == "compact":
+        return {"error": f"Task {task_id} is a private channel compaction task"}
     return task
 
 
@@ -79,7 +81,7 @@ def list_tasks(limit: int = 20, status: str = "") -> list[dict]:
     """List the most recent tasks (optionally filtered by status)."""
     _ensure_db()
     st = status.strip() or None
-    return queue_db.list_tasks(limit=limit, status=st)
+    return queue_db.list_tasks(limit=limit, status=st, exclude_sources=("compact",))
 
 
 @mcp.tool()
@@ -92,9 +94,9 @@ def cancel_task(task_id: int) -> dict:
 
 @mcp.tool()
 def claim_next_task() -> dict:
-    """Atomically claim the next 'pending' task and mark it 'running'."""
+    """Atomically claim the next stateless 'pending' task and mark it 'running'."""
     _ensure_db()
-    task = queue_db.claim_next_task()
+    task = queue_db.claim_next_task(include_channel_tasks=False)
     if not task:
         return {"status": "empty"}
     return task
@@ -102,15 +104,21 @@ def claim_next_task() -> dict:
 
 @mcp.tool()
 def finish_task(task_id: int, status: str, result: str = "", error: str = "") -> dict:
-    """Mark a task as 'done' or 'failed' and store its result or error."""
+    """Mark a stateless task as 'done' or 'failed' and store its result or error."""
     if status not in ("done", "failed"):
         return {"error": "status must be 'done' or 'failed'"}
     _ensure_db()
+    existing = queue_db.get_task(task_id)
+    if not existing:
+        return {"error": f"Task {task_id} not found"}
+    if existing.get("source") == "compact" or existing.get("channel_id"):
+        return {"error": "MCP cannot finalize channel-bound or compaction tasks"}
     final_status = queue_db.complete_task(
         task_id=task_id,
         status=status,
         result=result or None,
         error=error or None,
+        apply_channel_effects=False,
     )
     if final_status is None:
         return {"error": f"Task {task_id} not found"}
