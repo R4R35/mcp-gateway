@@ -259,6 +259,8 @@ All worker options can be passed as CLI flags or environment variables (in shell
 | `--require-os-user` | `WORKER_REQUIRED_USER` | any | Refuse to start `worker.py` unless running as this OS account (e.g. `agy-worker`). |
 | `--check-security` | — | off | Print runtime sandbox checks (never prints secrets) and exit `0`/`1`. |
 | `--output-mode` | `OUTPUT_MODE` | `terse` | Default response verbosity (`terse` instructs `agy` to reply in max 5–6 lines and write details into `README.md` in `workdir`; `verbose` sends the raw prompt). |
+| `--channel-memory-max-chars` | `CHANNEL_MEMORY_MAX_CHARS` | `2000` | Maximum characters of per-channel `[Memory]` injected into prompts and saved by `/compact`. |
+| `--skills-dir` | `SKILLS_DIR` | `./skills` | Directory containing safe Markdown skill files (`<name>.md`) loaded for configured channels. |
 | `--guardrails` / `--no-guardrails` | `GUARDRAILS_PROMPT_CHECK` | on (`1`) | Enable first-layer regex safety check for destructive/tampering prompts. |
 | `--skip-permissions` | `AGY_SKIP_PERMISSIONS` | off (`1` enables) | Pass `--dangerously-skip-permissions` to `agy`. |
 | `--use-shared-server` | `AGY_USE_SHARED_SERVER` | off (`1` enables) | Attach to the shared `agy` server instead of passing `--no-server`. |
@@ -338,7 +340,8 @@ All tests use Python's stdlib `unittest` with temporary SQLite databases and moc
 - `guardrails.py` — Defense-in-depth `WORKSPACE_ROOT` containment (traversal/symlink safe) and first-layer prompt guardrails.
 - `router.py` — Smart Model Router (zero-token heuristic tiers, short aliases, optional LLM tie-breaker, CLI dry-run).
 - `worker.py` — Background worker that polls `queue.db`, routes tasks, and executes them via `agy`.
-- `discord_bot.py` — Optional Discord bot frontend for submitting and tracking tasks remotely.
+- `discord_bot.py` — Optional Discord bot frontend for submitting and tracking tasks remotely (including `/channel setup`, `/channel info`, and `/compact`).
+- `skills/` — Safe Markdown skill files injected into configured channels (includes `skills/concise.md`).
 - `tests/` — Offline `unittest` test suite covering all modules.
 - `AGENTS.md` — TDD workflow, sandbox, security, and contribution rules for AI agents.
 - `.env.example` — Template for environment configuration.

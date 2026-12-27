@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 import discord_bot
 import guardrails
 import queue_db
+import router
 
 
 class TestDiscordBot(unittest.TestCase):
@@ -138,7 +139,16 @@ class TestDiscordBot(unittest.TestCase):
             discord_bot.BotConfig(token="dummy", allowed_user_ids=frozenset({1}))
         )
         cmds = sorted(c.name for c in bot.tree.get_commands())
-        self.assertEqual(cmds, ["ask", "cancel", "models", "project", "route", "status", "tasks"])
+        self.assertEqual(
+            cmds,
+            ["ask", "cancel", "channel", "compact", "models", "project", "route", "status", "tasks"],
+        )
+
+        channel_group = bot.tree.get_command("channel")
+        self.assertIsNotNone(channel_group)
+        assert channel_group is not None
+        ch_subs = sorted(c.name for c in channel_group.commands)  # type: ignore[attr-defined]
+        self.assertEqual(ch_subs, ["info", "setup"])
 
         project_group = bot.tree.get_command("project")
         self.assertIsNotNone(project_group)
@@ -582,6 +592,196 @@ class TestDiscordBot(unittest.TestCase):
             fake_wd_bound.ensure_subdir.assert_called_once_with("inbox")
             fake_inbox_bound.unlink_file.assert_any_call("b.txt")
             fake_inbox_bound.unlink_file.assert_any_call("a.txt")
+
+    def test_channel_setup_info_compact_and_stateless_isolation(self) -> None:
+        prev_db = os.environ.get("QUEUE_DB_PATH")
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            ws = base / "ws"
+            proj_dir = ws / "flappy"
+            skills_dir = base / "skills"
+            proj_dir.mkdir(parents=True)
+            skills_dir.mkdir(parents=True)
+            (skills_dir / "concise.md").write_text("# Concise\nShort replies.\n", encoding="utf-8")
+
+            os.environ["QUEUE_DB_PATH"] = str(base / "ch_bot.db")
+            queue_db.reload_db_path()
+            try:
+                queue_db.init_db()
+                bot = discord_bot.GatewayBot(
+                    discord_bot.BotConfig(
+                        token="dummy",
+                        allowed_user_ids=frozenset({100}),
+                        listen_channel_ids=frozenset({500}),
+                        workspace_root=ws,
+                        skills_dir=skills_dir,
+                        channel_memory_max_chars=2000,
+                    )
+                )
+
+                channel_group = bot.tree.get_command("channel")
+                assert channel_group is not None
+                setup_cmd = channel_group.get_command("setup")  # type: ignore[attr-defined]
+                info_cmd = channel_group.get_command("info")  # type: ignore[attr-defined]
+                compact_cmd = bot.tree.get_command("compact")
+                ask_cmd = bot.tree.get_command("ask")
+                assert setup_cmd and info_cmd and compact_cmd and ask_cmd
+
+                def make_interaction(channel_id: int) -> SimpleNamespace:
+                    status_msg = SimpleNamespace(add_reaction=AsyncMock(), edit=AsyncMock())
+                    return SimpleNamespace(
+                        user=SimpleNamespace(id=100),
+                        channel=SimpleNamespace(id=channel_id, parent_id=None),
+                        response=SimpleNamespace(
+                            send_message=AsyncMock(),
+                            defer=AsyncMock(),
+                        ),
+                        followup=SimpleNamespace(send=AsyncMock(return_value=status_msg)),
+                        original_response=AsyncMock(return_value=status_msg),
+                    )
+
+                # Unconfigured channel 400 remains stateless.
+                i_info_none = make_interaction(400)
+                asyncio.run(info_cmd.callback(i_info_none))
+                self.assertIn("stateless", i_info_none.response.send_message.call_args.args[0].lower())
+
+                i_cmp_none = make_interaction(400)
+                asyncio.run(compact_cmd.callback(i_cmp_none))
+                self.assertIn("not configured", i_cmp_none.response.send_message.call_args.args[0].lower())
+
+                i_ask_plain = make_interaction(400)
+                with patch.object(bot, "_track_watcher", side_effect=lambda coro: coro.close()):
+                    asyncio.run(ask_cmd.callback(i_ask_plain, prompt="hello stateless"))
+                t_plain = queue_db.list_tasks(limit=1)[0]
+                self.assertIsNone(t_plain["channel_id"])
+
+                # /channel setup rejects traversal / missing skills.
+                i_bad_skill = make_interaction(500)
+                asyncio.run(setup_cmd.callback(i_bad_skill, name="flappy", skills="../evil"))
+                self.assertIsNone(queue_db.get_channel("500"))
+                self.assertIn("invalid", i_bad_skill.response.send_message.call_args.args[0].lower())
+
+                i_miss_skill = make_interaction(500)
+                asyncio.run(setup_cmd.callback(i_miss_skill, name="flappy", skills="missing-skill"))
+                self.assertIsNone(queue_db.get_channel("500"))
+
+                # Valid /channel setup persists configuration.
+                i_setup = make_interaction(500)
+                asyncio.run(
+                    setup_cmd.callback(
+                        i_setup,
+                        name="flappy",
+                        workdir=str(proj_dir),
+                        skills="concise",
+                    )
+                )
+                saved_ch = queue_db.get_channel("500")
+                assert saved_ch is not None
+                self.assertEqual(saved_ch["name"], "flappy")
+                self.assertEqual(saved_ch["default_workdir"], str(proj_dir.resolve()))
+                self.assertEqual(saved_ch["skills"], "concise")
+
+                # /channel info shows saved metadata.
+                i_info = make_interaction(500)
+                asyncio.run(info_cmd.callback(i_info))
+                info_text = i_info.response.send_message.call_args.args[0]
+                self.assertIn("flappy", info_text)
+                self.assertIn("concise", info_text)
+
+                # /ask without workdir inherits channel default_workdir and channel_id.
+                i_ask_ch = make_interaction(500)
+                with patch.object(bot, "_track_watcher", side_effect=lambda coro: coro.close()):
+                    asyncio.run(ask_cmd.callback(i_ask_ch, prompt="add collision check"))
+                t_ch = queue_db.list_tasks(limit=1)[0]
+                self.assertEqual(t_ch["channel_id"], "500")
+                self.assertEqual(t_ch["workdir"], str(proj_dir.resolve()))
+
+                # on_message in listen channel 500 also inherits channel_id and default_workdir.
+                status_msg = SimpleNamespace(add_reaction=AsyncMock(), edit=AsyncMock())
+                msg = SimpleNamespace(
+                    author=SimpleNamespace(id=100, bot=False),
+                    channel=SimpleNamespace(id=500, parent_id=None),
+                    content="tune jump physics",
+                    reference=None,
+                    attachments=[],
+                    reply=AsyncMock(return_value=status_msg),
+                )
+                with patch.object(bot, "_track_watcher", side_effect=lambda coro: coro.close()):
+                    asyncio.run(bot.on_message(msg))  # type: ignore[arg-type]
+                t_msg = queue_db.list_tasks(limit=1)[0]
+                self.assertEqual(t_msg["channel_id"], "500")
+                self.assertEqual(t_msg["workdir"], str(proj_dir.resolve()))
+
+                # Complete t_ch to produce history for /compact.
+                while True:
+                    claimed = queue_db.claim_next_task()
+                    if not claimed:
+                        break
+                    queue_db.complete_task(claimed["id"], "done", result=f"done {claimed['id']}")
+                self.assertEqual(queue_db.get_channel("500")["tasks_since_compact"], 2)  # type: ignore[index]
+
+                # /compact enqueues a simple-tier summary task.
+                i_compact = make_interaction(500)
+                with patch.object(bot, "_track_watcher", side_effect=lambda coro: coro.close()):
+                    asyncio.run(compact_cmd.callback(i_compact, limit=10))
+                t_cmp = queue_db.list_tasks(limit=1)[0]
+                self.assertEqual(t_cmp["source"], "compact")
+                self.assertEqual(t_cmp["channel_id"], "500")
+                self.assertEqual(t_cmp["output_mode"], "verbose")
+                self.assertEqual(t_cmp["model"], router.RouterConfig.from_env().model_simple)
+                self.assertIn("add collision check", t_cmp["prompt"])
+                self.assertIn("tune jump physics", t_cmp["prompt"])
+
+                # Completing the compact task updates memory and resets counter.
+                c_cmp = queue_db.claim_next_task()
+                assert c_cmp is not None and c_cmp["id"] == t_cmp["id"]
+                queue_db.complete_task(
+                    t_cmp["id"],
+                    "done",
+                    result="Implemented collision checks and jump tuning.",
+                    memory_max_chars=2000,
+                )
+                ch_after = queue_db.get_channel("500")
+                assert ch_after is not None
+                self.assertIn("collision checks", ch_after["memory_summary"])
+                self.assertEqual(ch_after["tasks_since_compact"], 0)
+
+                # Retry reaction preserves channel_id.
+                queue_db.finish_task(t_ch["id"], "failed", error="transient")
+                orig_failed = queue_db.get_task(t_ch["id"])
+                assert orig_failed is not None
+                retry_reply = SimpleNamespace(id=990, add_reaction=AsyncMock(), edit=AsyncMock())
+                fail_msg = SimpleNamespace(
+                    id=880,
+                    content=discord_bot.format_task_header(orig_failed),
+                    author=SimpleNamespace(id=999),
+                    edit=AsyncMock(),
+                    reply=AsyncMock(return_value=retry_reply),
+                    add_reaction=AsyncMock(),
+                    remove_reaction=AsyncMock(),
+                )
+                ch_obj = SimpleNamespace(
+                    id=500,
+                    parent_id=None,
+                    fetch_message=AsyncMock(return_value=fail_msg),
+                    send=AsyncMock(),
+                )
+                payload = SimpleNamespace(user_id=100, channel_id=500, message_id=880, emoji="🔄")
+                with (
+                    patch.object(discord_bot.GatewayBot, "user", new_callable=PropertyMock, return_value=SimpleNamespace(id=999)),
+                    patch.object(bot, "get_channel", return_value=ch_obj),
+                    patch.object(bot, "_track_watcher", side_effect=lambda coro: coro.close()),
+                ):
+                    asyncio.run(bot.on_raw_reaction_add(payload))  # type: ignore[arg-type]
+                t_retry = queue_db.list_tasks(limit=1)[0]
+                self.assertEqual(t_retry["channel_id"], "500")
+                self.assertEqual(t_retry["prompt"], "add collision check")
+            finally:
+                if prev_db is None:
+                    os.environ.pop("QUEUE_DB_PATH", None)
+                else:
+                    os.environ["QUEUE_DB_PATH"] = prev_db
+                queue_db.reload_db_path()
 
 
 if __name__ == "__main__":

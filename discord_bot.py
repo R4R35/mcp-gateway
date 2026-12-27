@@ -244,6 +244,8 @@ class BotConfig:
     guardrails_enabled: bool = True
     extra_deny_patterns: tuple[str, ...] = ()
     max_attachment_mb: float = 10.0
+    channel_memory_max_chars: int = queue_db.DEFAULT_CHANNEL_MEMORY_MAX_CHARS
+    skills_dir: Path | None = None
 
     @property
     def max_attachment_bytes(self) -> int:
@@ -283,6 +285,12 @@ class BotConfig:
             0.1,
             float((os.environ.get("DISCORD_MAX_ATTACHMENT_MB") or "10").strip()),
         )
+        channel_memory_max_chars = max(
+            0,
+            int((os.environ.get("CHANNEL_MEMORY_MAX_CHARS") or str(queue_db.DEFAULT_CHANNEL_MEMORY_MAX_CHARS)).strip()),
+        )
+        skills_dir_raw = (os.environ.get("SKILLS_DIR") or "").strip()
+        skills_dir = Path(skills_dir_raw) if skills_dir_raw else None
         enable_reply_followups = _env_flag("DISCORD_ENABLE_REPLY_FOLLOWUPS", default=True)
         default_intent = bool(listen_channel_ids) or enable_reply_followups
         message_content_intent = _env_flag(
@@ -307,7 +315,38 @@ class BotConfig:
             guardrails_enabled=guardrail_cfg.prompt_guard_enabled,
             extra_deny_patterns=guardrail_cfg.extra_deny_patterns,
             max_attachment_mb=max_attachment_mb,
+            channel_memory_max_chars=channel_memory_max_chars,
+            skills_dir=skills_dir,
         )
+
+
+def build_compact_prompt(
+    channel: dict,
+    tasks: Sequence[dict],
+    *,
+    max_chars: int = queue_db.DEFAULT_CHANNEL_MEMORY_MAX_CHARS,
+) -> str:
+    """Build a bounded summarization prompt for the simple-tier /compact task."""
+    parts = [
+        f"Produce a concise, durable rolling memory summary for channel "
+        f"'{channel.get('name') or channel.get('channel_id')}'.",
+        f"Keep the summary strictly under {max_chars} characters. "
+        "Include key decisions, architecture facts, completed milestones, and open next steps. "
+        "Output ONLY the plain summary text (no preamble or code fence wrapper).",
+    ]
+    existing_memory = guardrails.redact_secrets(str(channel.get("memory_summary") or "").strip())
+    if existing_memory:
+        parts.append(f"\n[Existing Memory]\n{queue_db.truncate_memory(existing_memory, max_chars)}")
+
+    lines: list[str] = []
+    for task in tasks:
+        t_prompt = guardrails.redact_secrets(_preview(str(task.get("prompt") or ""), 240))
+        t_result = guardrails.redact_secrets(_preview(str(task.get("result") or ""), 320))
+        lines.append(f"- Task #{task['id']}: Prompt: {t_prompt} | Outcome: {t_result}")
+    if lines:
+        parts.append("\n[Recent Completed Tasks]\n" + "\n".join(lines))
+
+    return "\n".join(parts)
 
 
 def _write_unique_inbox_file(
@@ -635,9 +674,24 @@ class GatewayBot(discord.Client):
                 await interaction.response.send_message(f"🛡️ {verdict.reason}", ephemeral=True)
                 return
 
+            channel_id_str = (
+                str(interaction.channel.id)
+                if interaction.channel is not None and getattr(interaction.channel, "id", None) is not None
+                else None
+            )
+            channel_cfg = (
+                await asyncio.to_thread(queue_db.get_channel, channel_id_str)
+                if channel_id_str
+                else None
+            )
+            default_wd = (
+                (channel_cfg.get("default_workdir") or self.config.default_workdir)
+                if channel_cfg
+                else self.config.default_workdir
+            )
             resolved_workdir, err = validate_workdir(
                 workdir,
-                self.config.default_workdir,
+                default_wd,
                 self.config.allowed_workdirs,
                 workspace_root=self.config.workspace_root,
             )
@@ -671,6 +725,7 @@ class GatewayBot(discord.Client):
                 conversation_id=(conversation_id or "").strip() or None,
                 source="discord",
                 output_mode=output_mode,
+                channel_id=str(channel_cfg["channel_id"]) if channel_cfg else None,
             )
             log(
                 f"enqueued task #{task_id} via /ask by user={interaction.user.id} "
@@ -878,6 +933,202 @@ class GatewayBot(discord.Client):
 
         self.tree.add_command(project_group)
 
+        channel_group = app_commands.Group(
+            name="channel",
+            description="Configure per-channel workdir, skills, and rolling memory.",
+        )
+
+        @channel_group.command(
+            name="setup",
+            description="Bind this channel to a default workdir and Markdown skills.",
+        )
+        @app_commands.describe(
+            name="Optional friendly name for this channel.",
+            workdir="Optional default working directory (validated against WORKSPACE_ROOT).",
+            skills="Comma-separated skill names from ./skills/<name>.md (use 'none' to clear).",
+            reset_memory="Clear the stored channel memory summary and counter.",
+        )
+        async def channel_setup_cmd(
+            interaction: discord.Interaction,
+            name: str | None = None,
+            workdir: str | None = None,
+            skills: str | None = None,
+            reset_memory: bool = False,
+        ) -> None:
+            if not self.is_authorized(interaction):
+                await interaction.response.send_message("Not authorized.", ephemeral=True)
+                return
+
+            assert interaction.channel is not None
+            cid = str(interaction.channel.id)
+
+            resolved_workdir: str | None = None
+            if workdir is not None and workdir.strip():
+                resolved_workdir, wd_err = validate_workdir(
+                    workdir.strip(),
+                    None,
+                    self.config.allowed_workdirs,
+                    workspace_root=self.config.workspace_root,
+                )
+                if wd_err:
+                    await interaction.response.send_message(f"❌ {wd_err}", ephemeral=True)
+                    return
+
+            normalized_skills: str | None = None
+            if skills is not None:
+                raw_skills = skills.strip()
+                if not raw_skills or raw_skills.lower() in {"none", "-"}:
+                    normalized_skills = ""
+                else:
+                    valid_names, invalid_names = guardrails.parse_skill_names(raw_skills)
+                    if invalid_names:
+                        bad_list = ", ".join(f"`{n}`" for n in invalid_names)
+                        await interaction.response.send_message(
+                            f"❌ Invalid skill name(s): {bad_list}. "
+                            "Use names matching `[A-Za-z0-9][A-Za-z0-9_-]*` without `.md` or paths.",
+                            ephemeral=True,
+                        )
+                        return
+                    _, load_errors = guardrails.load_skills(
+                        valid_names,
+                        skills_dir=self.config.skills_dir,
+                    )
+                    if load_errors:
+                        await interaction.response.send_message(
+                            f"❌ {'; '.join(load_errors)}",
+                            ephemeral=True,
+                        )
+                        return
+                    normalized_skills = ",".join(valid_names)
+
+            saved = await asyncio.to_thread(
+                queue_db.upsert_channel,
+                cid,
+                name=(name.strip() if name is not None and name.strip() else None),
+                default_workdir=resolved_workdir,
+                skills=normalized_skills,
+                reset_memory=reset_memory,
+            )
+            await interaction.response.send_message(
+                f"⚙️ Channel `{cid}` configured:\n"
+                f"• **Name:** `{saved.get('name') or '-'}`\n"
+                f"• **Workdir:** `{saved.get('default_workdir') or '<global default>'}`\n"
+                f"• **Skills:** `{saved.get('skills') or '-'}`\n"
+                f"• **Tasks since compact:** `{saved.get('tasks_since_compact', 0)}`",
+                ephemeral=True,
+            )
+
+        @channel_group.command(
+            name="info",
+            description="Show the configured workdir, skills, and memory for this channel.",
+        )
+        async def channel_info_cmd(interaction: discord.Interaction) -> None:
+            if not self.is_authorized(interaction):
+                await interaction.response.send_message("Not authorized.", ephemeral=True)
+                return
+
+            assert interaction.channel is not None
+            cid = str(interaction.channel.id)
+            cfg = await asyncio.to_thread(queue_db.get_channel, cid)
+            if not cfg:
+                available = guardrails.list_available_skills(skills_dir=self.config.skills_dir)
+                avail_hint = ", ".join(f"`{s}`" for s in available) if available else "none"
+                await interaction.response.send_message(
+                    f"ℹ️ Channel `{cid}` is **stateless** (not configured).\n"
+                    f"Run `/channel setup` to bind a workdir/skills. Available skills: {avail_hint}.",
+                    ephemeral=True,
+                )
+                return
+
+            mem_raw = guardrails.redact_secrets(str(cfg.get("memory_summary") or "").strip())
+            mem_preview = (
+                f"{mem_raw[:600]}…" if len(mem_raw) > 600 else mem_raw
+            ) if mem_raw else "(empty)"
+            await interaction.response.send_message(
+                f"🧠 **Channel `{cid}`** (`{cfg.get('name') or '-'}`)\n"
+                f"• **Workdir:** `{cfg.get('default_workdir') or '<global default>'}`\n"
+                f"• **Skills:** `{cfg.get('skills') or '-'}`\n"
+                f"• **Tasks since compact:** `{cfg.get('tasks_since_compact', 0)}`\n"
+                f"• **Memory ({len(mem_raw)}/{self.config.channel_memory_max_chars} chars):**\n"
+                f"```\n{mem_preview}\n```",
+                ephemeral=True,
+            )
+
+        self.tree.add_command(channel_group)
+
+        @self.tree.command(
+            name="compact",
+            description="Summarize recent completed tasks into this channel's memory (simple tier).",
+        )
+        @app_commands.describe(limit="Number of recent completed tasks to summarize (1-20).")
+        async def compact_cmd(interaction: discord.Interaction, limit: int = 10) -> None:
+            if not self.is_authorized(interaction):
+                await interaction.response.send_message("Not authorized.", ephemeral=True)
+                return
+
+            assert interaction.channel is not None
+            cid = str(interaction.channel.id)
+            cfg = await asyncio.to_thread(queue_db.get_channel, cid)
+            if not cfg:
+                await interaction.response.send_message(
+                    "❌ This channel is not configured yet (stateless). Run `/channel setup` first.",
+                    ephemeral=True,
+                )
+                return
+
+            clamped = max(1, min(20, limit))
+            recent_tasks = await asyncio.to_thread(
+                queue_db.list_channel_tasks,
+                cid,
+                status="done",
+                limit=clamped,
+                exclude_sources=("compact",),
+                chronological=True,
+            )
+            if not recent_tasks:
+                await interaction.response.send_message(
+                    "ℹ️ No completed tasks found for this channel yet.",
+                    ephemeral=True,
+                )
+                return
+
+            resolved_workdir, wd_err = validate_workdir(
+                None,
+                cfg.get("default_workdir") or self.config.default_workdir,
+                self.config.allowed_workdirs,
+                workspace_root=self.config.workspace_root,
+            )
+            if wd_err:
+                await interaction.response.send_message(f"❌ {wd_err}", ephemeral=True)
+                return
+
+            compact_prompt = build_compact_prompt(
+                cfg,
+                recent_tasks,
+                max_chars=self.config.channel_memory_max_chars,
+            )
+            simple_model = router.RouterConfig.from_env().model_simple
+            task_id = await asyncio.to_thread(
+                queue_db.enqueue,
+                compact_prompt,
+                resolved_workdir,
+                model=simple_model,
+                source="compact",
+                output_mode="verbose",
+                channel_id=cid,
+            )
+            log(
+                f"enqueued compact task #{task_id} for channel={cid} "
+                f"(tasks={len(recent_tasks)}, model={simple_model})"
+            )
+            task = await asyncio.to_thread(queue_db.get_task, task_id)
+            await interaction.response.send_message(
+                format_task_header(task or {"id": task_id, "status": "pending"})
+            )
+            status_msg = await interaction.original_response()
+            await self._safe_add_reaction(status_msg, AUTO_STOP_EMOJI)
+            self._track_watcher(self._watch_task(task_id, status_msg, interaction.channel))
+
     async def on_message(self, message: discord.Message) -> None:
         if message.author.bot:
             return
@@ -928,9 +1179,24 @@ class GatewayBot(discord.Client):
                 await message.reply(f"🛡️ {verdict.reason}", mention_author=False)
                 return
 
+        channel_id_str = (
+            str(message.channel.id)
+            if getattr(message.channel, "id", None) is not None
+            else None
+        )
+        channel_cfg = (
+            await asyncio.to_thread(queue_db.get_channel, channel_id_str)
+            if channel_id_str
+            else None
+        )
+        default_wd = (
+            (channel_cfg.get("default_workdir") or self.config.default_workdir)
+            if channel_cfg
+            else self.config.default_workdir
+        )
         resolved_workdir, err = validate_workdir(
             None,
-            self.config.default_workdir,
+            default_wd,
             self.config.allowed_workdirs,
             workspace_root=self.config.workspace_root,
         )
@@ -957,6 +1223,7 @@ class GatewayBot(discord.Client):
             resolved_workdir,
             conversation_id=follow_up_conv_id,
             source="discord",
+            channel_id=str(channel_cfg["channel_id"]) if channel_cfg else None,
         )
         log(
             f"enqueued task #{task_id} via on_message "
@@ -1053,8 +1320,9 @@ class GatewayBot(discord.Client):
                 model=orig.get("model"),
                 effort=orig.get("effort"),
                 conversation_id=orig.get("conversation_id"),
-                source="discord",
+                source=orig.get("source") or "discord",
                 output_mode=orig.get("output_mode"),
+                channel_id=orig.get("channel_id"),
             )
             log(
                 f"retried task #{task_id} -> #{new_task_id} via reaction "

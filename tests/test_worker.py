@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import worker
+import queue_db
 
 
 class _FakePopen:
@@ -580,6 +581,126 @@ class TestWorker(unittest.TestCase):
             )
         cfg_v_cmd = mock_cfg_verbose.call_args.args[0]
         self.assertIn("--print=Build a parser", cfg_v_cmd)
+
+    def test_parse_args_channel_memory_max_chars_and_skills_dir(self) -> None:
+        with patch.dict(os.environ, {"CHANNEL_MEMORY_MAX_CHARS": "", "SKILLS_DIR": ""}, clear=False):
+            cfg = worker.parse_args([])
+            self.assertEqual(cfg.channel_memory_max_chars, 2000)
+            self.assertIsNone(cfg.skills_dir)
+
+        with patch.dict(os.environ, {"CHANNEL_MEMORY_MAX_CHARS": "1500"}, clear=False):
+            self.assertEqual(worker.parse_args([]).channel_memory_max_chars, 1500)
+
+        with patch.dict(os.environ, {"CHANNEL_MEMORY_MAX_CHARS": "1500"}, clear=False):
+            cfg_cli = worker.parse_args(["--channel-memory-max-chars", "500", "--skills-dir", "custom_skills"])
+            self.assertEqual(cfg_cli.channel_memory_max_chars, 500)
+            self.assertEqual(cfg_cli.skills_dir, "custom_skills")
+
+    def test_run_task_injects_channel_skills_and_memory_only_when_configured(self) -> None:
+        prev_db = os.environ.get("QUEUE_DB_PATH")
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            skills_dir = base / "skills"
+            skills_dir.mkdir()
+            (skills_dir / "concise.md").write_text("# Concise\nBe brief and exact.\n", encoding="utf-8")
+
+            os.environ["QUEUE_DB_PATH"] = str(base / "worker_ch.db")
+            queue_db.reload_db_path()
+            try:
+                queue_db.init_db()
+                queue_db.upsert_channel(
+                    "9001",
+                    name="alpha",
+                    skills="concise",
+                    memory_summary="M" * 2500,
+                )
+
+                ok_stdout = json.dumps({"status": "SUCCESS", "response": "ok"})
+
+                # Configured channel gets [Skills] and [Memory] bounded to cap.
+                with patch(
+                    "worker.subprocess.Popen",
+                    return_value=_FakePopen(stdout_text=ok_stdout + "\n"),
+                ) as mock_ch:
+                    worker.run_task_with_agy(
+                        {"id": 101, "prompt": "Add tests", "channel_id": "9001", "source": "discord"},
+                        worker.WorkerConfig(
+                            output_mode="verbose",
+                            channel_memory_max_chars=120,
+                            skills_dir=str(skills_dir),
+                        ),
+                        agy_bin="agy.exe",
+                    )
+                ch_cmd = mock_ch.call_args.args[0]
+                ch_print = next(arg for arg in ch_cmd if arg.startswith("--print="))
+                self.assertIn("[Skills]", ch_print)
+                self.assertIn("Be brief and exact.", ch_print)
+                self.assertIn("[Memory]", ch_print)
+                self.assertIn("M" * 120, ch_print)
+                self.assertNotIn("M" * 121, ch_print)
+                self.assertIn("Add tests", ch_print)
+
+                # Default cap of 2000 chars.
+                with patch(
+                    "worker.subprocess.Popen",
+                    return_value=_FakePopen(stdout_text=ok_stdout + "\n"),
+                ) as mock_ch_2000:
+                    worker.run_task_with_agy(
+                        {"id": 102, "prompt": "Add docs", "channel_id": "9001", "source": "discord"},
+                        worker.WorkerConfig(
+                            output_mode="verbose",
+                            channel_memory_max_chars=2000,
+                            skills_dir=str(skills_dir),
+                        ),
+                        agy_bin="agy.exe",
+                    )
+                ch2000_cmd = mock_ch_2000.call_args.args[0]
+                ch2000_print = next(arg for arg in ch2000_cmd if arg.startswith("--print="))
+                self.assertIn("M" * 2000, ch2000_print)
+                self.assertNotIn("M" * 2001, ch2000_print)
+
+                # Stateless tasks (no channel_id or unconfigured channel_id) stay clean.
+                for tid, cid in ((103, None), (104, "unconfigured-9999")):
+                    with patch(
+                        "worker.subprocess.Popen",
+                        return_value=_FakePopen(stdout_text=ok_stdout + "\n"),
+                    ) as mock_plain:
+                        worker.run_task_with_agy(
+                            {"id": tid, "prompt": "Plain question", "channel_id": cid},
+                            worker.WorkerConfig(
+                                output_mode="verbose",
+                                skills_dir=str(skills_dir),
+                            ),
+                            agy_bin="agy.exe",
+                        )
+                    plain_cmd = mock_plain.call_args.args[0]
+                    plain_print = next(arg for arg in plain_cmd if arg.startswith("--print="))
+                    self.assertNotIn("[Skills]", plain_print)
+                    self.assertNotIn("[Memory]", plain_print)
+
+                # Compaction meta-task does NOT inject [Skills] or [Memory].
+                with patch(
+                    "worker.subprocess.Popen",
+                    return_value=_FakePopen(stdout_text=ok_stdout + "\n"),
+                ) as mock_cmp:
+                    worker.run_task_with_agy(
+                        {"id": 105, "prompt": "Summarize tasks", "channel_id": "9001", "source": "compact"},
+                        worker.WorkerConfig(
+                            output_mode="verbose",
+                            skills_dir=str(skills_dir),
+                        ),
+                        agy_bin="agy.exe",
+                    )
+                cmp_cmd = mock_cmp.call_args.args[0]
+                cmp_print = next(arg for arg in cmp_cmd if arg.startswith("--print="))
+                self.assertNotIn("[Skills]", cmp_print)
+                self.assertNotIn("[Memory]", cmp_print)
+            finally:
+                if prev_db is None:
+                    os.environ.pop("QUEUE_DB_PATH", None)
+                else:
+                    os.environ["QUEUE_DB_PATH"] = prev_db
+                queue_db.reload_db_path()
 
 
 if __name__ == "__main__":

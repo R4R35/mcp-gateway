@@ -487,6 +487,80 @@ class TestGuardrails(unittest.TestCase):
             self.assertIn(102, closed)
             self.assertIn(103, closed)
 
+    def test_skill_loader_validates_names_blocks_traversal_and_loads_markdown(self) -> None:
+        # Repo ships with a valid skills/concise.md example.
+        repo_text, repo_err = guardrails.load_skill_markdown("concise")
+        self.assertIsNone(repo_err)
+        self.assertIsNotNone(repo_text)
+        assert repo_text is not None
+        self.assertTrue(len(repo_text.strip()) > 0)
+
+        for ok_name in ("concise", "python-3_rules"):
+            clean, err = guardrails.validate_skill_name(ok_name)
+            self.assertEqual(clean, ok_name)
+            self.assertIsNone(err)
+
+        for bad_name in ("", "../secret", "a/b", r"a\b", "concise.md", ".hidden", "CON", "has space"):
+            with self.subTest(bad_name=bad_name):
+                clean, err = guardrails.validate_skill_name(bad_name)
+                self.assertIsNone(clean)
+                self.assertIsNotNone(err)
+
+        valid, invalid = guardrails.parse_skill_names("concise, review, concise, ../evil")
+        self.assertEqual(valid, ["concise", "review"])
+        self.assertEqual(invalid, ["../evil"])
+
+        with tempfile.TemporaryDirectory() as td:
+            skills_dir = Path(td) / "skills"
+            skills_dir.mkdir()
+            (skills_dir / "concise.md").write_text("# Concise\nKeep answers short.\n", encoding="utf-8")
+            (skills_dir / "long.md").write_text("X" * 500, encoding="utf-8")
+            (skills_dir / "bad.md").mkdir()  # directory instead of file
+            (skills_dir / "notes.txt").write_text("ignored", encoding="utf-8")
+
+            text, err = guardrails.load_skill_markdown("concise", skills_dir=skills_dir)
+            self.assertIsNone(err)
+            assert text is not None
+            self.assertIn("Keep answers short.", text)
+
+            clipped, err_clip = guardrails.load_skill_markdown("long", skills_dir=skills_dir, max_chars=50)
+            self.assertIsNone(err_clip)
+            assert clipped is not None
+            self.assertLessEqual(len(clipped), 50)
+
+            missing, err_miss = guardrails.load_skill_markdown("missing", skills_dir=skills_dir)
+            self.assertIsNone(missing)
+            self.assertIsNotNone(err_miss)
+
+            bad_dir, err_dir = guardrails.load_skill_markdown("bad", skills_dir=skills_dir)
+            self.assertIsNone(bad_dir)
+            self.assertIsNotNone(err_dir)
+
+            # Reject symlink / reparse point skill file.
+            reparse_attr = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+            real_lstat = os.lstat
+
+            def fake_reparse_lstat(path: os.PathLike[str] | str, *args: object, **kwargs: object) -> object:
+                st = real_lstat(path)
+                if Path(path).name == "concise.md":
+                    class _FakeStat:
+                        st_mode = st.st_mode
+                        st_dev = st.st_dev
+                        st_ino = st.st_ino
+                        st_file_attributes = getattr(st, "st_file_attributes", 0) | reparse_attr
+                    return _FakeStat()
+                return st
+
+            with (
+                patch.object(guardrails, "_supports_dir_fd", return_value=False),
+                patch.object(guardrails.os, "lstat", side_effect=fake_reparse_lstat),
+            ):
+                rep_text, rep_err = guardrails.load_skill_markdown("concise", skills_dir=skills_dir)
+            self.assertIsNone(rep_text)
+            self.assertIsNotNone(rep_err)
+
+            self.assertEqual(guardrails.list_available_skills(skills_dir=skills_dir), ["concise", "long"])
+
 
 if __name__ == "__main__":
     unittest.main()
