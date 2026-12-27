@@ -704,6 +704,51 @@ class BoundDir:
         except FileNotFoundError:
             pass
 
+    def read_regular_text(self, name: str, *, max_bytes: int = 65536) -> str:
+        _validate_component_name(name)
+        limit = max(0, int(max_bytes))
+        if self._fd is not None:
+            flags = (
+                os.O_RDONLY
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_NONBLOCK", 0)
+                | getattr(os, "O_BINARY", 0)
+            )
+            fd = os.open(name, flags, dir_fd=self._fd)
+            try:
+                fst = os.fstat(fd)
+                if not stat.S_ISREG(fst.st_mode):
+                    raise OSError(f"Path is not a regular file: {name}")
+                fh = os.fdopen(fd, "rb")
+            except BaseException:
+                os.close(fd)
+                raise
+            with fh:
+                return fh.read(limit).decode("utf-8", errors="replace")
+
+        self._verify_identity()
+        target = self.path / name
+        st = os.lstat(target)
+        if _is_reparse_or_symlink_stat(st):
+            raise OSError(f"File cannot be a symlink or reparse point: {name}")
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"Path is not a regular file: {name}")
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+        fd = os.open(os.fspath(target), flags)
+        try:
+            self._verify_identity()
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode):
+                raise OSError(f"Path is not a regular file: {name}")
+            if (fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino):
+                raise OSError(f"File changed while opening: {name}")
+            fh = os.fdopen(fd, "rb")
+        except BaseException:
+            os.close(fd)
+            raise
+        with fh:
+            return fh.read(limit).decode("utf-8", errors="replace")
+
 
 def sanitize_filename(
     name: str,
@@ -785,6 +830,138 @@ def ensure_project_dir(
                 return bound_project.path.resolve(), None
     except OSError as exc:
         return None, f"Failed to prepare project directory: {exc}"
+
+
+DEFAULT_SKILLS_DIR = Path(__file__).resolve().parent / "skills"
+SKILL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+
+
+def validate_skill_name(name: str) -> tuple[str | None, str | None]:
+    """Validate a single skill identifier (no paths, dots, spaces, or reserved names)."""
+    cleaned = (name or "").strip()
+    if (
+        not cleaned
+        or not SKILL_NAME_RE.fullmatch(cleaned)
+        or cleaned.upper() in _WINDOWS_RESERVED_NAMES
+    ):
+        return (
+            None,
+            f"Invalid skill name {name!r}. Use 1-64 characters matching "
+            "[A-Za-z0-9][A-Za-z0-9_-]* (without .md, slashes, or spaces).",
+        )
+    return cleaned, None
+
+
+def parse_skill_names(raw: str | None) -> tuple[list[str], list[str]]:
+    """Split a comma/whitespace-separated skill list into (valid_names, invalid_names)."""
+    if not raw or not raw.strip():
+        return [], []
+    valid: list[str] = []
+    invalid: list[str] = []
+    seen_valid: set[str] = set()
+    for token in re.split(r"[,\s]+", raw.strip()):
+        if not token:
+            continue
+        clean, err = validate_skill_name(token)
+        if err or clean is None:
+            invalid.append(token)
+            continue
+        if clean not in seen_valid:
+            seen_valid.add(clean)
+            valid.append(clean)
+    return valid, invalid
+
+
+def load_skill_markdown(
+    name: str,
+    *,
+    skills_dir: Path | None = None,
+    max_chars: int = 8000,
+) -> tuple[str | None, str | None]:
+    """Safely read `<skills_dir>/<name>.md` without traversal or symlink escapes."""
+    if max_chars <= 0:
+        return None, "max_chars must be a positive integer."
+    clean_name, err = validate_skill_name(name)
+    if err or clean_name is None:
+        return None, err or "Invalid skill name."
+
+    base_dir = Path(skills_dir) if skills_dir is not None else DEFAULT_SKILLS_DIR
+    try:
+        with BoundDir.open(base_dir, boundary=base_dir) as bound_skills:
+            content = bound_skills.read_regular_text(
+                f"{clean_name}.md",
+                max_bytes=max(1, max_chars * 4),
+            )
+    except FileNotFoundError:
+        return None, f"Skill not found: {clean_name}"
+    except OSError as exc:
+        return None, f"Failed to load skill '{clean_name}': {exc}"
+
+    trimmed = content.strip()
+    if max_chars > 0 and len(trimmed) > max_chars:
+        trimmed = trimmed[:max_chars]
+    return trimmed, None
+
+
+def load_skills(
+    skill_names: Iterable[str],
+    *,
+    skills_dir: Path | None = None,
+    max_chars_per_skill: int = 8000,
+    max_total_chars: int = 16000,
+) -> tuple[list[tuple[str, str]], list[str]]:
+    """Load multiple Markdown skills, returning ([(name, text), ...], errors)."""
+    loaded: list[tuple[str, str]] = []
+    errors: list[str] = []
+    remaining = max(0, int(max_total_chars))
+
+    for raw_name in skill_names:
+        if remaining <= 0:
+            errors.append(
+                f"Skill '{raw_name.strip()}' skipped: total skill character budget "
+                f"({max_total_chars}) exhausted."
+            )
+            continue
+        per_limit = min(max(1, int(max_chars_per_skill)), remaining)
+        text, err = load_skill_markdown(
+            raw_name,
+            skills_dir=skills_dir,
+            max_chars=per_limit,
+        )
+        if err or text is None:
+            errors.append(err or f"Failed to load skill '{raw_name}'.")
+            continue
+        if text:
+            loaded.append((raw_name.strip(), text))
+            remaining -= len(text)
+    return loaded, errors
+
+
+def list_available_skills(*, skills_dir: Path | None = None) -> list[str]:
+    """Return sorted valid skill names from regular non-reparse `.md` files."""
+    base_dir = Path(skills_dir) if skills_dir is not None else DEFAULT_SKILLS_DIR
+    if not base_dir.is_dir():
+        return []
+    names: list[str] = []
+    try:
+        with BoundDir.open(base_dir, boundary=base_dir) as bound_skills:
+            for entry in os.scandir(bound_skills.path):
+                if not entry.name.endswith(".md"):
+                    continue
+                stem = entry.name[:-3]
+                clean, err = validate_skill_name(stem)
+                if err or clean is None:
+                    continue
+                try:
+                    st = os.lstat(entry.path)
+                except OSError:
+                    continue
+                if _is_reparse_or_symlink_stat(st) or not stat.S_ISREG(st.st_mode):
+                    continue
+                names.append(clean)
+    except OSError:
+        return []
+    return sorted(names)
 
 
 def check_required_os_user(required_user: str | None) -> tuple[bool, str]:

@@ -5,6 +5,8 @@ from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
+import guardrails
+
 DB_PATH = Path(os.environ.get("QUEUE_DB_PATH") or (Path(__file__).parent / "queue.db"))
 
 
@@ -29,6 +31,9 @@ def _transaction() -> Iterator[sqlite3.Connection]:
             yield conn
 
 
+DEFAULT_CHANNEL_MEMORY_MAX_CHARS = 2000
+QUEUE_PROTOCOL_VERSION = 6
+
 OPTIONAL_COLUMNS: tuple[tuple[str, str], ...] = (
     ("model", "TEXT"),
     ("effort", "TEXT"),
@@ -38,7 +43,49 @@ OPTIONAL_COLUMNS: tuple[tuple[str, str], ...] = (
     ("routed_model", "TEXT"),
     ("route_reason", "TEXT"),
     ("output_mode", "TEXT"),
+    ("channel_id", "TEXT"),
+    ("worker_version", "INTEGER"),
+    ("base_memory_version", "INTEGER"),
+    ("compact_upto_task_id", "INTEGER"),
 )
+
+CHANNEL_OPTIONAL_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("name", "TEXT"),
+    ("default_workdir", "TEXT"),
+    ("skills", "TEXT"),
+    ("memory_summary", "TEXT"),
+    ("tasks_since_compact", "INTEGER NOT NULL DEFAULT 0"),
+    ("memory_version", "INTEGER NOT NULL DEFAULT 0"),
+    ("updated_at", "TEXT"),
+)
+
+
+def _default_memory_max_chars() -> int:
+    raw = (os.environ.get("CHANNEL_MEMORY_MAX_CHARS") or "").strip()
+    if not raw:
+        return DEFAULT_CHANNEL_MEMORY_MAX_CHARS
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return DEFAULT_CHANNEL_MEMORY_MAX_CHARS
+
+
+def _active_secrets() -> tuple[str, ...]:
+    token = (os.environ.get("DISCORD_BOT_TOKEN") or "").strip()
+    return (token,) if token else ()
+
+
+def _redact_memory(text: str | None) -> str:
+    return guardrails.redact_secrets(text or "", extra_secrets=_active_secrets())
+
+
+def truncate_memory(text: str | None, max_chars: int) -> str:
+    cleaned = (text or "").strip()
+    if max_chars <= 0:
+        return ""
+    if len(cleaned) <= max_chars:
+        return cleaned
+    return cleaned[:max_chars]
 
 
 def init_db() -> None:
@@ -60,7 +107,11 @@ def init_db() -> None:
                 source TEXT,
                 routed_model TEXT,
                 route_reason TEXT,
-                output_mode TEXT
+                output_mode TEXT,
+                channel_id TEXT,
+                worker_version INTEGER,
+                base_memory_version INTEGER,
+                compact_upto_task_id INTEGER
             )
         """)
         existing_cols = {
@@ -69,6 +120,41 @@ def init_db() -> None:
         for col_name, col_type in OPTIONAL_COLUMNS:
             if col_name not in existing_cols:
                 conn.execute(f"ALTER TABLE tasks ADD COLUMN {col_name} {col_type}")
+
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS channels (
+                channel_id TEXT PRIMARY KEY,
+                name TEXT,
+                default_workdir TEXT,
+                skills TEXT,
+                memory_summary TEXT,
+                tasks_since_compact INTEGER NOT NULL DEFAULT 0,
+                memory_version INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL
+            )
+        """)
+        existing_channel_cols = {
+            row["name"] for row in conn.execute("PRAGMA table_info(channels)").fetchall()
+        }
+        for col_name, col_type in CHANNEL_OPTIONAL_COLUMNS:
+            if col_name not in existing_channel_cols:
+                conn.execute(f"ALTER TABLE channels ADD COLUMN {col_name} {col_type}")
+
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_tasks_channel_id ON tasks (channel_id, id DESC)"
+        )
+        conn.execute(
+            f"""
+            CREATE TRIGGER IF NOT EXISTS trg_tasks_require_channel_worker
+            BEFORE UPDATE OF status ON tasks
+            WHEN NEW.status = 'running'
+              AND (OLD.channel_id IS NOT NULL OR OLD.source = 'compact')
+              AND COALESCE(NEW.worker_version, 0) < {QUEUE_PROTOCOL_VERSION}
+            BEGIN
+              SELECT RAISE(ABORT, 'Incompatible worker cannot claim channel-aware task');
+            END;
+            """
+        )
 
 
 def _now() -> str:
@@ -84,37 +170,69 @@ def enqueue(
     conversation_id: str | None = None,
     source: str | None = None,
     output_mode: str | None = None,
+    channel_id: str | None = None,
+    base_memory_version: int | None = None,
+    compact_upto_task_id: int | None = None,
 ) -> int:
     now = _now()
+    normalized_channel_id = (str(channel_id).strip() or None) if channel_id is not None else None
     with _transaction() as conn:
         cur = conn.execute(
             "INSERT INTO tasks ("
             "prompt, workdir, status, created_at, updated_at, "
-            "model, effort, conversation_id, source, output_mode"
-            ") VALUES (?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?)",
-            (prompt, workdir, now, now, model, effort, conversation_id, source, output_mode),
+            "model, effort, conversation_id, source, output_mode, channel_id, "
+            "base_memory_version, compact_upto_task_id"
+            ") VALUES (?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                prompt,
+                workdir,
+                now,
+                now,
+                model,
+                effort,
+                conversation_id,
+                source,
+                output_mode,
+                normalized_channel_id,
+                base_memory_version,
+                compact_upto_task_id,
+            ),
         )
         return int(cur.lastrowid)
 
 
-def claim_next_task() -> dict | None:
+def claim_next_task(
+    *,
+    include_channel_tasks: bool = True,
+    worker_version: int = QUEUE_PROTOCOL_VERSION,
+) -> dict | None:
     now = _now()
     with _transaction() as conn:
-        row = conn.execute(
-            "SELECT * FROM tasks WHERE status = 'pending' ORDER BY id ASC LIMIT 1"
-        ).fetchone()
+        if include_channel_tasks:
+            row = conn.execute(
+                "SELECT * FROM tasks WHERE status = 'pending' ORDER BY id ASC LIMIT 1"
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT * FROM tasks "
+                "WHERE status = 'pending' "
+                "AND channel_id IS NULL "
+                "AND (source IS NULL OR source != 'compact') "
+                "ORDER BY id ASC LIMIT 1"
+            ).fetchone()
         if not row:
             return None
         cur = conn.execute(
-            "UPDATE tasks SET status = 'running', updated_at = ? "
+            "UPDATE tasks SET status = 'running', updated_at = ?, worker_version = ? "
             "WHERE id = ? AND status = 'pending'",
-            (now, row["id"]),
+            (now, int(worker_version), row["id"]),
         )
         if cur.rowcount == 0:
             return None
         task = dict(row)
         task["status"] = "running"
         task["updated_at"] = now
+        task["worker_version"] = int(worker_version)
         return task
 
 
@@ -209,6 +327,8 @@ def complete_task(
     tokens_used: int | None = None,
     routed_model: str | None = None,
     route_reason: str | None = None,
+    memory_max_chars: int | None = None,
+    apply_channel_effects: bool = True,
 ) -> str | None:
     """Atomically finalize a 'running' task, preserving any accepted cancellation."""
     now = _now()
@@ -233,6 +353,103 @@ def complete_task(
             ),
         )
         if cur.rowcount > 0:
+            if status == "done" and apply_channel_effects:
+                meta = conn.execute(
+                    "SELECT channel_id, source, created_at, "
+                    "base_memory_version, compact_upto_task_id "
+                    "FROM tasks WHERE id = ?",
+                    (task_id,),
+                ).fetchone()
+                ch_id = (str(meta["channel_id"]).strip() if meta and meta["channel_id"] else "")
+                if ch_id:
+                    src = str(meta["source"] or "") if meta else ""
+                    if src == "compact":
+                        sanitized_result = _redact_memory(result)
+                        if not sanitized_result.strip():
+                            conn.execute(
+                                "UPDATE tasks SET status = 'failed', result = NULL, "
+                                "error = 'Compact failed: model returned an empty summary.', "
+                                "updated_at = ? WHERE id = ?",
+                                (now, task_id),
+                            )
+                            return "failed"
+
+                        ch_row = conn.execute(
+                            "SELECT memory_version FROM channels WHERE channel_id = ?",
+                            (ch_id,),
+                        ).fetchone()
+                        if ch_row is None:
+                            conn.execute(
+                                "UPDATE tasks SET status = 'failed', result = NULL, "
+                                "error = 'Compact failed: channel no longer exists.', "
+                                "updated_at = ? WHERE id = ?",
+                                (now, task_id),
+                            )
+                            return "failed"
+
+                        current_ver = int(ch_row["memory_version"] or 0)
+                        base_ver = meta["base_memory_version"]
+                        if base_ver is not None and int(base_ver) != current_ver:
+                            conn.execute(
+                                "UPDATE tasks SET status = 'failed', result = NULL, "
+                                "error = 'Compact rejected: channel memory changed or was reset while compaction was in flight.', "
+                                "updated_at = ? WHERE id = ?",
+                                (now, task_id),
+                            )
+                            return "failed"
+
+                        limit = (
+                            _default_memory_max_chars()
+                            if memory_max_chars is None
+                            else max(0, int(memory_max_chars))
+                        )
+                        compact_upto = meta["compact_upto_task_id"]
+                        compact_created_at = str(meta["created_at"] or "")
+                        if compact_upto is not None:
+                            remaining_row = conn.execute(
+                                "SELECT COUNT(*) AS cnt FROM tasks "
+                                "WHERE channel_id = ? "
+                                "AND status = 'done' "
+                                "AND (source IS NULL OR source != 'compact') "
+                                "AND (id > ? OR updated_at > ?)",
+                                (ch_id, int(compact_upto), compact_created_at),
+                            ).fetchone()
+                        else:
+                            remaining_row = conn.execute(
+                                "SELECT COUNT(*) AS cnt FROM tasks "
+                                "WHERE channel_id = ? "
+                                "AND status = 'done' "
+                                "AND (source IS NULL OR source != 'compact') "
+                                "AND (updated_at > ? OR (updated_at = ? AND id > ?))",
+                                (ch_id, compact_created_at, compact_created_at, task_id),
+                            ).fetchone()
+                        remaining = int(remaining_row["cnt"]) if remaining_row else 0
+                        upd_cur = conn.execute(
+                            "UPDATE channels SET memory_summary = ?, "
+                            "tasks_since_compact = ?, memory_version = memory_version + 1, "
+                            "updated_at = ? WHERE channel_id = ? AND memory_version = ?",
+                            (
+                                truncate_memory(sanitized_result, limit),
+                                remaining,
+                                now,
+                                ch_id,
+                                current_ver,
+                            ),
+                        )
+                        if upd_cur.rowcount == 0:
+                            conn.execute(
+                                "UPDATE tasks SET status = 'failed', result = NULL, "
+                                "error = 'Compact rejected: channel memory changed concurrently.', "
+                                "updated_at = ? WHERE id = ?",
+                                (now, task_id),
+                            )
+                            return "failed"
+                    else:
+                        conn.execute(
+                            "UPDATE channels SET tasks_since_compact = tasks_since_compact + 1, "
+                            "updated_at = ? WHERE channel_id = ?",
+                            (now, ch_id),
+                        )
             return status
 
         cur = conn.execute(
@@ -273,7 +490,7 @@ def reconcile_interrupted_task(task_id: int) -> str | None:
             return "cancelled"
 
         cur = conn.execute(
-            "UPDATE tasks SET status = 'pending', updated_at = ? "
+            "UPDATE tasks SET status = 'pending', worker_version = NULL, updated_at = ? "
             "WHERE id = ? AND status = 'running'",
             (now, task_id),
         )
@@ -287,7 +504,7 @@ def reconcile_interrupted_task(task_id: int) -> str | None:
 def requeue_task(task_id: int) -> bool:
     with _transaction() as conn:
         cur = conn.execute(
-            "UPDATE tasks SET status = 'pending', updated_at = ? "
+            "UPDATE tasks SET status = 'pending', worker_version = NULL, updated_at = ? "
             "WHERE id = ? AND status = 'running'",
             (_now(), task_id),
         )
@@ -304,7 +521,8 @@ def requeue_running_tasks() -> int:
             (now,),
         )
         cur = conn.execute(
-            "UPDATE tasks SET status = 'pending', updated_at = ? WHERE status = 'running'",
+            "UPDATE tasks SET status = 'pending', worker_version = NULL, updated_at = ? "
+            "WHERE status = 'running'",
             (now,),
         )
         return cur.rowcount
@@ -316,17 +534,28 @@ def get_task(task_id: int) -> dict | None:
         return dict(row) if row else None
 
 
-def list_tasks(limit: int = 20, status: str | None = None) -> list[dict]:
+def list_tasks(
+    limit: int = 20,
+    status: str | None = None,
+    *,
+    exclude_sources: tuple[str, ...] = (),
+) -> list[dict]:
+    clauses: list[str] = []
+    params: list[object] = []
+    if status:
+        clauses.append("status = ?")
+        params.append(status)
+    if exclude_sources:
+        placeholders = ",".join("?" for _ in exclude_sources)
+        clauses.append(f"(source IS NULL OR source NOT IN ({placeholders}))")
+        params.extend(exclude_sources)
+    params.append(limit)
+    where_sql = f"WHERE {' AND '.join(clauses)} " if clauses else ""
     with _transaction() as conn:
-        if status:
-            rows = conn.execute(
-                "SELECT * FROM tasks WHERE status = ? ORDER BY id DESC LIMIT ?",
-                (status, limit),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                "SELECT * FROM tasks ORDER BY id DESC LIMIT ?", (limit,)
-            ).fetchall()
+        rows = conn.execute(
+            f"SELECT * FROM tasks {where_sql}ORDER BY id DESC LIMIT ?",
+            params,
+        ).fetchall()
         return [dict(r) for r in rows]
 
 
@@ -362,3 +591,179 @@ def cancel_task(task_id: int) -> bool:
             (now, task_id),
         )
         return cur.rowcount > 0
+
+
+def upsert_channel(
+    channel_id: str,
+    *,
+    name: str | None = None,
+    default_workdir: str | None = None,
+    skills: str | None = None,
+    memory_summary: str | None = None,
+    reset_memory: bool = False,
+) -> dict:
+    cid = str(channel_id).strip()
+    if not cid:
+        raise ValueError("channel_id must not be empty.")
+    now = _now()
+    redacted_memory = (
+        None
+        if (reset_memory or memory_summary is None)
+        else _redact_memory(memory_summary)
+    )
+    with _transaction() as conn:
+        if reset_memory:
+            conn.execute(
+                "INSERT INTO channels ("
+                "channel_id, name, default_workdir, skills, memory_summary, "
+                "tasks_since_compact, memory_version, updated_at"
+                ") VALUES (?, ?, ?, ?, '', 0, 1, ?) "
+                "ON CONFLICT(channel_id) DO UPDATE SET "
+                "name = COALESCE(excluded.name, channels.name), "
+                "default_workdir = COALESCE(excluded.default_workdir, channels.default_workdir), "
+                "skills = COALESCE(excluded.skills, channels.skills), "
+                "memory_summary = '', "
+                "tasks_since_compact = 0, "
+                "memory_version = channels.memory_version + 1, "
+                "updated_at = excluded.updated_at",
+                (cid, name, default_workdir, skills, now),
+            )
+            conn.execute(
+                "UPDATE tasks SET status = 'cancelled', "
+                "error = COALESCE(error, 'Cancelled due to channel memory reset.'), "
+                "updated_at = ? "
+                "WHERE channel_id = ? AND source = 'compact' AND status = 'pending'",
+                (now, cid),
+            )
+        elif redacted_memory is not None:
+            conn.execute(
+                "INSERT INTO channels ("
+                "channel_id, name, default_workdir, skills, memory_summary, "
+                "tasks_since_compact, memory_version, updated_at"
+                ") VALUES (?, ?, ?, ?, ?, 0, 1, ?) "
+                "ON CONFLICT(channel_id) DO UPDATE SET "
+                "name = COALESCE(excluded.name, channels.name), "
+                "default_workdir = COALESCE(excluded.default_workdir, channels.default_workdir), "
+                "skills = COALESCE(excluded.skills, channels.skills), "
+                "memory_summary = excluded.memory_summary, "
+                "memory_version = channels.memory_version + 1, "
+                "updated_at = excluded.updated_at",
+                (cid, name, default_workdir, skills, redacted_memory, now),
+            )
+        else:
+            conn.execute(
+                "INSERT INTO channels ("
+                "channel_id, name, default_workdir, skills, memory_summary, "
+                "tasks_since_compact, memory_version, updated_at"
+                ") VALUES (?, ?, ?, ?, '', 0, 0, ?) "
+                "ON CONFLICT(channel_id) DO UPDATE SET "
+                "name = COALESCE(excluded.name, channels.name), "
+                "default_workdir = COALESCE(excluded.default_workdir, channels.default_workdir), "
+                "skills = COALESCE(excluded.skills, channels.skills), "
+                "updated_at = excluded.updated_at",
+                (cid, name, default_workdir, skills, now),
+            )
+        row = conn.execute(
+            "SELECT * FROM channels WHERE channel_id = ?",
+            (cid,),
+        ).fetchone()
+        assert row is not None
+        return dict(row)
+
+
+def get_channel(channel_id: str | None) -> dict | None:
+    cid = (str(channel_id).strip() if channel_id is not None else "")
+    if not cid:
+        return None
+    with _transaction() as conn:
+        row = conn.execute(
+            "SELECT * FROM channels WHERE channel_id = ?",
+            (cid,),
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def list_channels() -> list[dict]:
+    with _transaction() as conn:
+        rows = conn.execute(
+            "SELECT * FROM channels ORDER BY channel_id ASC"
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def update_channel_memory(
+    channel_id: str,
+    memory_summary: str,
+    *,
+    reset_counter: bool = True,
+    max_chars: int | None = None,
+) -> bool:
+    cid = str(channel_id).strip()
+    if not cid:
+        return False
+    limit = _default_memory_max_chars() if max_chars is None else max(0, int(max_chars))
+    truncated = truncate_memory(_redact_memory(memory_summary), limit)
+    now = _now()
+    with _transaction() as conn:
+        if reset_counter:
+            cur = conn.execute(
+                "UPDATE channels SET memory_summary = ?, tasks_since_compact = 0, "
+                "memory_version = memory_version + 1, updated_at = ? "
+                "WHERE channel_id = ?",
+                (truncated, now, cid),
+            )
+        else:
+            cur = conn.execute(
+                "UPDATE channels SET memory_summary = ?, "
+                "memory_version = memory_version + 1, updated_at = ? "
+                "WHERE channel_id = ?",
+                (truncated, now, cid),
+            )
+        return cur.rowcount > 0
+
+
+def increment_channel_tasks(channel_id: str) -> bool:
+    cid = str(channel_id).strip()
+    if not cid:
+        return False
+    with _transaction() as conn:
+        cur = conn.execute(
+            "UPDATE channels SET tasks_since_compact = tasks_since_compact + 1, updated_at = ? "
+            "WHERE channel_id = ?",
+            (_now(), cid),
+        )
+        return cur.rowcount > 0
+
+
+def list_channel_tasks(
+    channel_id: str,
+    *,
+    status: str | None = "done",
+    limit: int = 10,
+    exclude_sources: tuple[str, ...] = ("compact",),
+    chronological: bool = True,
+) -> list[dict]:
+    cid = str(channel_id).strip()
+    if not cid:
+        return []
+    clamped = max(1, int(limit))
+    clauses = ["channel_id = ?"]
+    params: list[object] = [cid]
+    if status is not None:
+        clauses.append("status = ?")
+        params.append(status)
+    if exclude_sources:
+        placeholders = ",".join("?" for _ in exclude_sources)
+        clauses.append(f"(source IS NULL OR source NOT IN ({placeholders}))")
+        params.extend(exclude_sources)
+    params.append(clamped)
+    where_sql = " AND ".join(clauses)
+    with _transaction() as conn:
+        rows = conn.execute(
+            f"SELECT * FROM tasks WHERE {where_sql} ORDER BY id DESC LIMIT ?",
+            params,
+        ).fetchall()
+    result = [dict(r) for r in rows]
+    if chronological:
+        result.reverse()
+    return result

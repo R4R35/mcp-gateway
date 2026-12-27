@@ -26,6 +26,7 @@ import router
 MAX_ARG_PROMPT_LEN = 20_000
 POLL_WAIT_SLICE_SEC = 0.2
 SUCCESS_STATUSES = {"", "SUCCESS", "OK", "COMPLETED"}
+DEFAULT_CHANNEL_MEMORY_MAX_CHARS = queue_db.DEFAULT_CHANNEL_MEMORY_MAX_CHARS
 VALID_OUTPUT_MODES: tuple[str, ...] = ("terse", "verbose")
 TERSE_OUTPUT_INSTRUCTION = (
     "[Output instructions: Reply in at most 5-6 concise lines with the key outcome/summary. "
@@ -33,6 +34,45 @@ TERSE_OUTPUT_INSTRUCTION = (
     "in the current working directory.]"
 )
 _POPEN_CLS = subprocess.Popen
+
+
+def build_channel_context_prompt(
+    prompt: str,
+    channel: dict | None,
+    *,
+    skills_dir: Path | None = None,
+    memory_max_chars: int = DEFAULT_CHANNEL_MEMORY_MAX_CHARS,
+) -> str:
+    """Prepend [Skills] and bounded [Memory] sections when a channel is configured."""
+    if not channel:
+        return prompt
+
+    sections: list[str] = []
+    raw_skills = channel.get("skills")
+    if raw_skills:
+        valid_names, invalid_names = guardrails.parse_skill_names(str(raw_skills))
+        for bad in invalid_names:
+            log(f"Ignoring invalid skill name configured for channel {channel.get('channel_id')}: {bad!r}")
+        if valid_names:
+            loaded_skills, skill_errors = guardrails.load_skills(
+                valid_names,
+                skills_dir=skills_dir,
+            )
+            for err in skill_errors:
+                log(f"Skill load warning for channel {channel.get('channel_id')}: {err}")
+            if loaded_skills:
+                skill_blocks = [
+                    f"### {name}\n{content}" for name, content in loaded_skills
+                ]
+                sections.append("[Skills]\n" + "\n\n".join(skill_blocks))
+
+    memory_text = queue_db.truncate_memory(channel.get("memory_summary"), memory_max_chars)
+    if memory_text:
+        sections.append(f"[Memory]\n{memory_text}")
+
+    if not sections:
+        return prompt
+    return "\n\n".join(sections) + f"\n\n{prompt}"
 
 
 def apply_output_mode(
@@ -73,6 +113,8 @@ class WorkerConfig:
     strict_sandbox: bool = True
     required_user: str | None = None
     output_mode: str = "terse"
+    channel_memory_max_chars: int = DEFAULT_CHANNEL_MEMORY_MAX_CHARS
+    skills_dir: str | None = None
     check_security: bool = False
     once: bool = False
 
@@ -375,8 +417,33 @@ def run_task_with_agy(
             elapsed_sec=time.monotonic() - started,
         )
 
+    prompt_with_context = prompt
+    channel_id = (str(task.get("channel_id") or "").strip() or None)
+    if channel_id and str(task.get("source") or "") != "compact":
+        channel = queue_db.get_channel(channel_id)
+        if channel:
+            skills_path = Path(config.skills_dir) if config.skills_dir else None
+            prompt_with_context = build_channel_context_prompt(
+                prompt,
+                channel,
+                skills_dir=skills_path,
+                memory_max_chars=config.channel_memory_max_chars,
+            )
+            if prompt_with_context != prompt:
+                ctx_verdict = guardrails.check_prompt_guardrails(
+                    prompt_with_context,
+                    enabled=config.guardrails_enabled,
+                    extra_deny_patterns=guardrail_cfg.extra_deny_patterns,
+                )
+                if not ctx_verdict.allowed:
+                    return TaskRunResult(
+                        ok=False,
+                        error=f"Channel context blocked: {ctx_verdict.reason}",
+                        elapsed_sec=time.monotonic() - started,
+                    )
+
     effective_prompt, _ = apply_output_mode(
-        prompt,
+        prompt_with_context,
         task.get("output_mode"),
         default_mode=config.output_mode,
     )
@@ -688,6 +755,17 @@ def parse_args(argv: list[str] | None = None) -> WorkerConfig:
         help="Default response verbosity ('terse' limits chat replies to 5-6 lines and puts details in README.md; env: OUTPUT_MODE).",
     )
     parser.add_argument(
+        "--channel-memory-max-chars",
+        type=int,
+        default=int((os.environ.get("CHANNEL_MEMORY_MAX_CHARS") or str(DEFAULT_CHANNEL_MEMORY_MAX_CHARS)).strip()),
+        help="Maximum characters of per-channel [Memory] injected into prompts (env: CHANNEL_MEMORY_MAX_CHARS).",
+    )
+    parser.add_argument(
+        "--skills-dir",
+        default=(os.environ.get("SKILLS_DIR") or "").strip() or None,
+        help="Directory containing safe Markdown skill files (default: ./skills; env: SKILLS_DIR).",
+    )
+    parser.add_argument(
         "--check-security",
         action="store_true",
         help="Run sandbox security checks and exit without starting the worker loop.",
@@ -718,6 +796,8 @@ def parse_args(argv: list[str] | None = None) -> WorkerConfig:
         strict_sandbox=bool(ns.strict_sandbox),
         required_user=(ns.require_os_user or "").strip() or None,
         output_mode=ns.output_mode,
+        channel_memory_max_chars=max(0, ns.channel_memory_max_chars),
+        skills_dir=(ns.skills_dir or "").strip() or None,
         check_security=bool(ns.check_security),
         once=ns.once,
     )
@@ -913,11 +993,17 @@ def main(argv: list[str] | None = None) -> int:
                 tokens_used=outcome.tokens_used,
                 routed_model=decision.model,
                 route_reason=decision.reason,
+                memory_max_chars=config.channel_memory_max_chars,
             )
 
             conv_part = f" conv={outcome.conversation_id}" if outcome.conversation_id else ""
             tokens_part = f" tokens={outcome.tokens_used}" if outcome.tokens_used is not None else ""
             if final_status == "done":
+                if str(task.get("source") or "") == "compact" and task.get("channel_id"):
+                    log(
+                        f"task #{task_id} compacted memory for channel {task['channel_id']} "
+                        f"(cap={config.channel_memory_max_chars} chars)"
+                    )
                 log(
                     f"task #{task_id} {final_status} in {outcome.elapsed_sec:.2f}s"
                     f"{conv_part}{tokens_part}: {_preview(outcome.result)}"
