@@ -225,6 +225,9 @@ class TestRouter(unittest.TestCase):
             "Cat costa un bilet de tren Bucuresti - Brasov?",
             "Ce inseamna WAL mode in SQLite?",
             "Check docs.python.org for asyncio release notes",
+            "Vreau sa mi cauti un deal bun pentru rtx 5080 in romania",
+            "Vreau sa imi cauti un deal bun pentru RTX 5080 in Romania la magazine de incredere cu pret actualizat si link direct",
+            "Find me a good deal for an RTX 5080 in Romania with verified links and current VAT",
         ]
         for prompt in simple_with_workdir:
             with self.subTest(simple_prompt=prompt):
@@ -238,6 +241,7 @@ class TestRouter(unittest.TestCase):
             "What does worker.py do?",
             "Run the tests",
             "Fix the handler in main.py",
+            "Cauta in router.py unde e bug-ul",
         ]
         for prompt in medium_with_workdir:
             with self.subTest(medium_prompt=prompt):

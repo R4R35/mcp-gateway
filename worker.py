@@ -38,8 +38,11 @@ TERSE_OUTPUT_INSTRUCTION = (
     "[Output instructions: Reply in at most 5-6 concise lines with the key outcome/summary. "
     "For coding or project work, write lengthy technical details, implementation notes, or breakdowns "
     "into README.md in the current working directory. "
-    "Do NOT create or modify any files (including README.md) for informational questions or web searches "
-    "unless the user explicitly asks for a file; include any relevant URLs directly in your reply.]"
+    "For informational, Q&A, web-search, or shopping tasks: "
+    "(1) Do NOT create or modify any files (including README.md) unless the user explicitly asks for a file—answer inline; "
+    "(2) Never emit local file:/// links when no file was requested; "
+    "(3) Never fabricate or guess URLs—include only exact URLs retrieved from tool/search output directly in your reply, "
+    "and verify current prices, taxes, and VAT rates instead of assuming old defaults.]"
 )
 _POPEN_CLS = subprocess.Popen
 

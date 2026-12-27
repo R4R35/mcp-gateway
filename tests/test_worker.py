@@ -560,8 +560,10 @@ class TestWorker(unittest.TestCase):
         self.assertIn("5-6", terse_print)
         self.assertIn("README.md", terse_print)
         self.assertIn("Do NOT create or modify any files (including README.md)", terse_print)
-        self.assertIn("informational questions or web searches", terse_print)
-        self.assertIn("URLs directly in your reply", terse_print)
+        self.assertIn("informational, Q&A, web-search, or shopping tasks", terse_print)
+        self.assertIn("file:///", terse_print)
+        self.assertIn("Never fabricate or guess URLs", terse_print)
+        self.assertIn("VAT", terse_print)
         self.assertIn("Build a parser", terse_print)
 
         with patch(
